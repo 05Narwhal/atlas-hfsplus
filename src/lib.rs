@@ -89,6 +89,7 @@ use journal::JournalState;
 use links::{LinkResolver, link_of};
 use volume_header::{Located, VolumeHeader, hfs_time, locate, read_header};
 
+pub mod alloc;
 pub mod allocation;
 pub mod attributes;
 pub mod btree;
