@@ -159,7 +159,7 @@ impl ForkMap {
 
     /// Maps fork byte `pos` to (volume byte offset, bytes left in its run).
     /// `None` when `pos` is past the mapped extents.
-    fn locate(&self, pos: u64) -> Option<(u64, u64)> {
+    pub(crate) fn locate(&self, pos: u64) -> Option<(u64, u64)> {
         let bs = u64::from(self.block_size);
         let after = self
             .runs

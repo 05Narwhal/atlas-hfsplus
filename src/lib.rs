@@ -93,6 +93,7 @@ pub mod alloc;
 pub mod allocation;
 pub mod attributes;
 pub mod btree;
+pub mod btree_write;
 // `be_i16` still has no caller outside tests.
 #[allow(dead_code)]
 #[doc(hidden)]

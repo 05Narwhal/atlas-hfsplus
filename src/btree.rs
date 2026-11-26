@@ -38,13 +38,13 @@ const MIN_NODE_SIZE: u16 = 512;
 const MAX_NODE_SIZE: u16 = 32768;
 
 /// Hard cap on tree depth, whatever the header says.
-const MAX_DEPTH: u16 = 32;
+pub(crate) const MAX_DEPTH: u16 = 32;
 
 /// Bytes read from node 0 to learn the node size: descriptor plus header record.
 const HEADER_PREFIX_LEN: usize = NODE_DESCRIPTOR_LEN + HEADER_RECORD_LEN;
 
 /// Index of the map record (the node allocation bitmap) in the header node.
-const MAP_RECORD: u16 = 2;
+pub(crate) const MAP_RECORD: u16 = 2;
 
 /// Bytes [`BTree::scan_leaves`] asks the fork for per `read_bulk` call,
 /// before rounding down to a whole number of nodes (at least one).
@@ -116,7 +116,8 @@ impl HeaderRecord {
         })
     }
 
-    fn rules(&self) -> KeyRules {
+    /// The key layout the header describes.
+    pub fn rules(&self) -> KeyRules {
         KeyRules {
             big_keys: self.attributes & BIG_KEYS_MASK != 0,
             variable_index_keys: self.attributes & VARIABLE_INDEX_KEYS_MASK != 0,
@@ -127,10 +128,13 @@ impl HeaderRecord {
 
 /// What a node needs from the header to split records into key and data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct KeyRules {
-    big_keys: bool,
-    variable_index_keys: bool,
-    max_key_length: u16,
+pub struct KeyRules {
+    /// Key lengths are `u16` ([`BIG_KEYS_MASK`]) rather than `u8`.
+    pub big_keys: bool,
+    /// Index keys occupy their own length ([`VARIABLE_INDEX_KEYS_MASK`]).
+    pub variable_index_keys: bool,
+    /// Largest key length, not counting the length field.
+    pub max_key_length: u16,
 }
 
 /// The kind of a node (`kind` in the node descriptor).
@@ -147,7 +151,7 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
-    fn from_byte(b: u8) -> Option<Self> {
+    pub(crate) fn from_byte(b: u8) -> Option<Self> {
         match b {
             0xFF => Some(Self::Leaf),
             0x00 => Some(Self::Index),
@@ -157,8 +161,8 @@ impl NodeKind {
         }
     }
 
-    /// The on-disk byte, for error values.
-    fn to_byte(self) -> u8 {
+    /// The on-disk byte of the kind.
+    pub(crate) fn to_byte(self) -> u8 {
         match self {
             Self::Leaf => 0xFF,
             Self::Index => 0x00,
@@ -182,6 +186,7 @@ pub struct Record<'a> {
 ///
 /// Construction checks the descriptor and the offset table; record access
 /// reads in place from the node buffer.
+#[derive(Clone)]
 pub struct Node {
     number: u32,
     buf: Box<[u8]>,
@@ -209,7 +214,7 @@ impl fmt::Debug for Node {
 
 impl Node {
     /// Validates `buf` as node `number`.
-    fn parse(
+    pub(crate) fn parse(
         number: u32,
         buf: Box<[u8]>,
         rules: KeyRules,
@@ -347,8 +352,23 @@ impl Node {
         be_u16(&self.buf, at).map(usize::from)
     }
 
-    fn into_buf(self) -> Box<[u8]> {
+    pub(crate) fn into_buf(self) -> Box<[u8]> {
         self.buf
+    }
+
+    /// The node's bytes.
+    pub(crate) fn buf(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// The byte range of record `index` in the node buffer.
+    pub(crate) fn record_span(&self, index: u16) -> Option<std::ops::Range<usize>> {
+        if index >= self.count {
+            return None;
+        }
+        let start = self.offset(index)?;
+        let end = self.offset(index.checked_add(1)?)?;
+        Some(start..end)
     }
 
     /// The node's number in the tree.
@@ -569,6 +589,16 @@ impl BTree {
     /// The header record.
     pub fn header(&self) -> &HeaderRecord {
         &self.header
+    }
+
+    /// The fork the tree reads from.
+    pub(crate) fn file(&self) -> &Arc<dyn BlockSource> {
+        &self.file
+    }
+
+    /// The name used for the tree in errors.
+    pub(crate) fn structure(&self) -> &'static str {
+        self.structure
     }
 
     fn bad_kind(&self, node: &Node) -> Error {
@@ -1087,6 +1117,7 @@ impl LeafCursor {
 #[allow(dead_code, missing_docs)]
 pub mod fixtures {
     use super::*;
+    use crate::btree_write;
     use atlas_fs_core::io::block::MemSource;
 
     /// Node kind bytes.
@@ -1105,26 +1136,10 @@ pub mod fixtures {
         backward: u32,
         records: &[Vec<u8>],
     ) -> Vec<u8> {
-        let mut b = vec![0u8; size];
-        b[0..4].copy_from_slice(&forward.to_be_bytes());
-        b[4..8].copy_from_slice(&backward.to_be_bytes());
-        b[8] = kind as u8;
-        b[9] = height;
-        b[10..12].copy_from_slice(&(records.len() as u16).to_be_bytes());
-        let mut offsets = Vec::new();
-        let mut at = NODE_DESCRIPTOR_LEN;
-        for r in records {
-            b[at..at + r.len()].copy_from_slice(r);
-            offsets.push(at as u16);
-            at += r.len();
-        }
-        offsets.push(at as u16);
-        for (i, o) in offsets.iter().enumerate() {
-            let pos = size - 2 * (i + 1);
-            b[pos..pos + 2].copy_from_slice(&o.to_be_bytes());
-        }
-        assert!(at <= size - 2 * offsets.len(), "fixture node overflows");
-        b
+        let kind = NodeKind::from_byte(kind as u8).expect("fixture node kind");
+        let list: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+        btree_write::encode_node(size, kind, height, forward, backward, &list)
+            .expect("fixture node overflows")
     }
 
     /// Writes offset-table entry `i` of a built node.
@@ -1133,27 +1148,26 @@ pub mod fixtures {
         node[pos..pos + 2].copy_from_slice(&value.to_be_bytes());
     }
 
+    /// The key layout of the fixtures' leaf and variable index records.
+    const BIG: KeyRules = KeyRules {
+        big_keys: true,
+        variable_index_keys: true,
+        max_key_length: u16::MAX,
+    };
+
     /// A keyed record with a `u16` key length, padded so data is even.
     pub fn keyed(key: &[u8], data: &[u8]) -> Vec<u8> {
-        let mut r = (key.len() as u16).to_be_bytes().to_vec();
-        r.extend_from_slice(key);
-        if r.len() % 2 == 1 {
-            r.push(0);
-        }
-        r.extend_from_slice(data);
-        r
+        btree_write::leaf_record(&BIG, key, data).expect("fixture key")
     }
 
     /// An index record whose key field occupies `max_key_length` bytes.
     pub fn fixed_index(key: &[u8], max_key_length: usize, child: u32) -> Vec<u8> {
-        let mut r = (key.len() as u16).to_be_bytes().to_vec();
-        r.extend_from_slice(key);
-        r.resize(2 + max_key_length, 0);
-        if r.len() % 2 == 1 {
-            r.push(0);
-        }
-        r.extend_from_slice(&child.to_be_bytes());
-        r
+        let rules = KeyRules {
+            big_keys: true,
+            variable_index_keys: false,
+            max_key_length: u16::try_from(max_key_length).expect("fixture key length"),
+        };
+        btree_write::index_record(&rules, key, child).expect("fixture key")
     }
 
     /// An index record with a variable-length key.
@@ -1163,54 +1177,22 @@ pub mod fixtures {
 
     /// The 106 header record bytes.
     pub fn header_record(h: &HeaderRecord) -> Vec<u8> {
-        let mut b = vec![0u8; HEADER_RECORD_LEN];
-        b[0..2].copy_from_slice(&h.depth.to_be_bytes());
-        b[2..6].copy_from_slice(&h.root_node.to_be_bytes());
-        b[6..10].copy_from_slice(&h.leaf_records.to_be_bytes());
-        b[10..14].copy_from_slice(&h.first_leaf.to_be_bytes());
-        b[14..18].copy_from_slice(&h.last_leaf.to_be_bytes());
-        b[18..20].copy_from_slice(&h.node_size.to_be_bytes());
-        b[20..22].copy_from_slice(&h.max_key_length.to_be_bytes());
-        b[22..26].copy_from_slice(&h.total_nodes.to_be_bytes());
-        b[26..30].copy_from_slice(&h.free_nodes.to_be_bytes());
-        b[36] = h.btree_type;
-        b[37] = h.key_compare_type;
-        b[38..42].copy_from_slice(&h.attributes.to_be_bytes());
-        b
+        btree_write::encode_header_record(h)
     }
 
     /// Byte offset of the map record in a node built by [`header_node`].
-    pub const MAP_RECORD_AT: usize = NODE_DESCRIPTOR_LEN + HEADER_RECORD_LEN + 128;
+    pub const MAP_RECORD_AT: usize = btree_write::MAP_RECORD_AT;
 
     /// Node 0: header record, 128-byte user data record, map record. The
     /// map marks nodes `0..total_nodes` in use, as far as it reaches.
     pub fn header_node(h: &HeaderRecord) -> Vec<u8> {
-        let size = usize::from(h.node_size);
-        let len = size - MAP_RECORD_AT - 8;
-        let mut map = vec![0u8; len];
-        for n in 0..(h.total_nodes as usize).min(len * 8) {
-            map[n / 8] |= 0x80 >> (n % 8);
-        }
-        node(
-            size,
-            HEADER,
-            0,
-            0,
-            0,
-            &[header_record(h), vec![0; 128], map],
-        )
+        btree_write::encode_header_node(h).expect("fixture header node")
     }
 
     /// Sets the use bit of node `number` in the map record of a header node
     /// built by [`header_node`].
     pub fn set_node_used(header: &mut [u8], number: usize, used: bool) {
-        let at = MAP_RECORD_AT + number / 8;
-        let bit = 0x80u8 >> (number % 8);
-        if used {
-            header[at] |= bit;
-        } else {
-            header[at] &= !bit;
-        }
+        btree_write::set_map_bit(header, number, used).expect("fixture map bit");
     }
 
     /// A header with the given shape, `u16` keys and variable index keys.
