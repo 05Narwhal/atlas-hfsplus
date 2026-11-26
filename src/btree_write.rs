@@ -175,6 +175,14 @@ pub fn leaf_record(rules: &KeyRules, key: &[u8], data: &[u8]) -> Result<Vec<u8>>
 pub fn index_record(rules: &KeyRules, key: &[u8], child: u32) -> Result<Vec<u8>> {
     let mut record = key_field(rules, key)?;
     if !rules.variable_index_keys {
+        // Every index key of such a tree has the maximum length, in its
+        // length field too (`fsck_hfs` rejects the node otherwise).
+        if rules.big_keys {
+            put(&mut record, 0, &rules.max_key_length.to_be_bytes()).ok_or_else(no_fit)?;
+        } else {
+            let max = u8::try_from(rules.max_key_length).map_err(|_| no_fit())?;
+            put(&mut record, 0, &[max]).ok_or_else(no_fit)?;
+        }
         let len_field = if rules.big_keys { 2usize } else { 1 };
         let occupied = len_field
             .checked_add(usize::from(rules.max_key_length))
@@ -1888,8 +1896,11 @@ mod tests {
 
     type Cmp = fn(&[u8], &[u8]) -> Result<Ordering>;
 
+    /// Compares the first four bytes: index keys are padded to the maximum
+    /// key length, so a comparator must ignore what follows the key proper.
     fn plain(a: &[u8], b: &[u8]) -> Result<Ordering> {
-        Ok(a.cmp(b))
+        let head = |s: &[u8]| s.get(..4).map(<[u8]>::to_vec).unwrap_or_else(|| s.to_vec());
+        Ok(head(a).cmp(&head(b)))
     }
 
     /// Compares ASCII keys without regard to case.
@@ -2262,7 +2273,7 @@ mod tests {
                 let root = h.w.header().root_node;
                 h.check();
                 let node = h.reader().read_node(root).unwrap();
-                assert_eq!(node.record(0).unwrap().key, &key(k)[..], "{layout:?}");
+                assert_eq!(&node.record(0).unwrap().key[..4], &key(k)[..], "{layout:?}");
             }
             // Deleting the smallest key moves the keys up the tree again.
             for _ in 0..70 {
@@ -2274,7 +2285,7 @@ mod tests {
                 h.assert_model(&model);
                 let node = h.reader().read_node(root).unwrap();
                 if node.kind() == NodeKind::Index {
-                    assert_eq!(node.record(0).unwrap().key, &key(next)[..]);
+                    assert_eq!(&node.record(0).unwrap().key[..4], &key(next)[..]);
                 }
             }
         }
