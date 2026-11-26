@@ -134,6 +134,32 @@ fn load<'a>(
     }
 }
 
+/// Sets or clears the bits of blocks `[start, start + count)` that fall in
+/// `bytes`, the bitmap piece that begins at byte `piece_offset` of the bitmap.
+/// Blocks outside the piece are left to the piece that has them.
+fn write_bits(bytes: &mut [u8], piece_offset: u64, start: u32, count: u32, value: bool) {
+    let first_bit = piece_offset.saturating_mul(8);
+    let bits = u64::try_from(bytes.len()).unwrap_or(0).saturating_mul(8);
+    let lo = u64::from(start).max(first_bit);
+    let hi = u64::from(start)
+        .saturating_add(u64::from(count))
+        .min(first_bit.saturating_add(bits));
+    // Bounded: `hi - lo` is at most the piece's bits, one per turn.
+    let mut bit = lo;
+    while bit < hi {
+        let rel = bit.saturating_sub(first_bit);
+        let mask = 0x80u8 >> u32::try_from(rel & 7).unwrap_or(0);
+        if let Some(byte) = bytes.get_mut(usize::try_from(rel >> 3).unwrap_or(usize::MAX)) {
+            if value {
+                *byte |= mask;
+            } else {
+                *byte &= !mask;
+            }
+        }
+        bit = bit.saturating_add(1);
+    }
+}
+
 impl Allocator {
     /// An allocator over `bitmap` (the bitmap bytes themselves).
     ///
@@ -384,6 +410,55 @@ impl Allocator {
             .filter(|(_, piece)| piece.dirty)
             .map(|(&idx, piece)| (idx.saturating_mul(PIECE_BYTES), piece.bytes.as_slice()))
             .collect()
+    }
+
+    /// Whether any block was taken since the last `mark_clean`.
+    pub fn allocated_since_clean(&self) -> bool {
+        self.undo
+            .iter()
+            .any(|&(_, count, previous)| !previous && count > 0)
+    }
+
+    /// Whether any block was freed since the last `mark_clean`.
+    pub fn freed_since_clean(&self) -> bool {
+        self.undo
+            .iter()
+            .any(|&(_, count, previous)| previous && count > 0)
+    }
+
+    /// The dirty pieces as [`Self::dirty_pieces`] gives them, but with every
+    /// bit that was set at the last `mark_clean` and has been cleared since
+    /// set again: the bitmap with this operation's allocations and without its
+    /// frees. A commit writes this first and the real pieces after the trees,
+    /// so a crash in between leaks blocks (set but unowned) and never frees a
+    /// block a record still points at (design 3.4). The pieces are copies.
+    pub fn dirty_pieces_before_frees(&self) -> Vec<(u64, Vec<u8>)> {
+        let mut out: Vec<(u64, Vec<u8>)> = self
+            .pieces
+            .iter()
+            .filter(|(_, piece)| piece.dirty)
+            .map(|(&idx, piece)| (idx.saturating_mul(PIECE_BYTES), piece.bytes.clone()))
+            .collect();
+        if !self.freed_since_clean() {
+            return out;
+        }
+        // The bitmap as it was at the last `mark_clean`: the log undone,
+        // newest first, on a second copy. Current OR original has every bit
+        // set that either has: the freed blocks come back, and nothing else
+        // changes (a block taken and freed again within the operation was
+        // clear at the start, so it stays clear).
+        let mut original: Vec<(u64, Vec<u8>)> = out.clone();
+        for &(start, count, previous) in self.undo.iter().rev() {
+            for (offset, bytes) in &mut original {
+                write_bits(bytes, *offset, start, count, previous);
+            }
+        }
+        for ((_, now), (_, then)) in out.iter_mut().zip(&original) {
+            for (n, t) in now.iter_mut().zip(then) {
+                *n |= *t;
+            }
+        }
+        out
     }
 
     /// Says the dirty pieces are written. Older checkpoints stop being valid.
@@ -813,6 +888,79 @@ mod tests {
         let after = bits(&mut a, 100);
         a.rollback(stale);
         assert_eq!(bits(&mut a, 100), after);
+    }
+
+    #[test]
+    fn before_frees_keeps_freed_bits_set_and_the_flags_follow_the_log() {
+        // 100,000 blocks: the frees and takes below touch two pieces.
+        let total = 100_000;
+        let (mut a, _t) = alloc(total, &[(0, 40_000)], vec![]);
+        assert!(!a.allocated_since_clean() && !a.freed_since_clean());
+        assert!(a.dirty_pieces_before_frees().is_empty());
+
+        // Only a take: the same bytes as `dirty_pieces`.
+        let taken = a.allocate(10, 1).unwrap();
+        assert_eq!(taken, vec![run(40_000, 10)]);
+        assert!(a.allocated_since_clean() && !a.freed_since_clean());
+        let plain: Vec<(u64, Vec<u8>)> = a
+            .dirty_pieces()
+            .into_iter()
+            .map(|(o, b)| (o, b.to_vec()))
+            .collect();
+        assert_eq!(a.dirty_pieces_before_frees(), plain);
+        a.mark_clean();
+        assert!(!a.allocated_since_clean() && !a.freed_since_clean());
+
+        // A free across the 32,768-block piece edge plus a take elsewhere,
+        // and a block taken and freed again within the operation.
+        a.free(&[run(32_760, 20)]).unwrap();
+        let fresh = a.allocate(5, 1).unwrap();
+        assert_eq!(fresh, vec![run(40_010, 5)]);
+        let temp = a.allocate(3, 1).unwrap();
+        a.free(&temp).unwrap();
+        assert!(a.allocated_since_clean() && a.freed_since_clean());
+        let before = a.dirty_pieces_before_frees();
+        let after: Vec<(u64, Vec<u8>)> = a
+            .dirty_pieces()
+            .into_iter()
+            .map(|(o, b)| (o, b.to_vec()))
+            .collect();
+        assert_eq!(before.len(), after.len());
+        let bit = |pieces: &[(u64, Vec<u8>)], block: u32| {
+            let byte = u64::from(block / 8);
+            let (offset, bytes) = pieces
+                .iter()
+                .rev()
+                .find(|(o, _)| *o <= byte)
+                .expect("a piece");
+            bytes[usize::try_from(byte - offset).unwrap()] & (0x80 >> (block % 8)) != 0
+        };
+        for block in 32_760..32_780 {
+            assert!(
+                bit(&before, block),
+                "freed block {block} is set before the frees"
+            );
+            assert!(!bit(&after, block), "freed block {block} is clear after");
+        }
+        for block in 40_000..40_015 {
+            assert!(bit(&before, block) && bit(&after, block));
+        }
+        // Taken and freed again: clear at the start, clear in both.
+        for block in 40_015..40_018 {
+            assert!(!bit(&before, block) && !bit(&after, block));
+        }
+        // Bits nothing touched are the same.
+        assert!(bit(&before, 100) && bit(&before, 20_000));
+        // The two images differ only in the freed run.
+        let differing: usize = before
+            .iter()
+            .zip(&after)
+            .map(|((_, x), (_, y))| x.iter().zip(y).filter(|(p, q)| p != q).count())
+            .sum();
+        assert!(differing > 0 && differing <= 4);
+        // Rolling the operation back leaves no flags behind.
+        a.mark_clean();
+        assert!(!a.freed_since_clean());
     }
 
     #[test]
