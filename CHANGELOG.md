@@ -1,5 +1,9 @@
 # Changelog
 
+## 26.0.3-a
+
+Writing: create, rename, move, remove and overwrite on HFS+ and HFSX, journal transactions and writing on journaled volumes, stale-journal reset. Opt in through write::mount_writable.
+
 ## 26.0.2-a
 
 Crate metadata: the documentation link now points to https://disk-atlas.julianloy.com/docs and the homepage field is removed. No code changes.
