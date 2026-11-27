@@ -34,7 +34,19 @@
 //! sets `lastMountedVersion` to `'ATLS'` and writes the header before anything
 //! else. `close` flushes, sets bit 8 and writes the volume header and its
 //! alternate copy. The alternate copy is also written whenever the extents of
-//! the catalog or extents file change (tree growth).
+//! the catalog or extents file change (tree growth). The attributes tree's
+//! nodes go with the catalog's.
+//!
+//! # Rename, remove, overwrite
+//!
+//! `rename` renames and moves in one call. `remove` frees both forks, every
+//! extents overflow record of the file and every attributes-tree record of its
+//! id (their blocks too); a folder must be empty. `overwrite` writes the new
+//! data fork to fresh blocks, swaps it into the file record and frees the old
+//! runs last. All three refuse (with [`Error::ReadOnly`] and a reason, before
+//! anything is written) the root, anything in a private folder, hard links and
+//! locked files; `overwrite` also refuses compressed files, and a folder moved
+//! into itself or a descendant is refused.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -61,7 +73,8 @@ use crate::extents::{
     ExtentDescriptor, ForkData, ForkMap, ForkSource, ForkType, Geometry, fork_map,
 };
 use crate::fork_write::{
-    EXTENTS_PER_RECORD, NewFork, compare_extent_keys, overflow_record, runs_of, write_new_fork,
+    EXTENTS_PER_RECORD, ForkRuns, NewFork, attribute_records_of, compare_extent_keys,
+    overflow_record, read_fork_runs, remove_overflow_keys, runs_of, write_new_fork,
 };
 use crate::links::{DIR_PRIVATE_FOLDER, FILE_PRIVATE_FOLDER, link_of};
 use crate::unicode::{NameCompare, compose, decompose};
@@ -169,8 +182,6 @@ impl std::fmt::Debug for WriteOptions {
 
 /// Why a writer refuses everything after a commit failed part-way.
 const FAILED_REASON: &str = "a write to this volume failed; open it again (run First Aid on a Mac)";
-/// Why rename, remove and overwrite are not there yet.
-const NOT_YET: &str = "not supported yet";
 /// Why a locked file cannot be changed.
 const LOCKED_REASON: &str = "the file is locked";
 /// Why a hard link cannot be changed.
@@ -179,6 +190,12 @@ const LINK_REASON: &str = "hard links are not changed by Disk Atlas";
 const COMPRESSED_REASON: &str = "the file is compressed (decmpfs): its content is not changed";
 /// Why nothing is created inside a private folder.
 const PRIVATE_REASON: &str = "this is one of the volume's private folders (hard link storage)";
+/// Why the root folder cannot be renamed, moved or removed.
+const ROOT_REASON: &str = "the root folder of a volume cannot be renamed, moved or deleted";
+/// Most folders a walk up the folder threads passes (a guard against loops).
+const MAX_ANCESTORS: u32 = 65_536;
+/// BSD `UF_COMPRESSED` in the owner flags.
+const UF_COMPRESSED: u8 = 0x20;
 
 fn refuse(reason: impl Into<Cow<'static, str>>) -> Error {
     Error::ReadOnly {
@@ -243,6 +260,92 @@ pub(crate) fn catalog_key(parent: u32, units: &[u16]) -> Vec<u8> {
     key
 }
 
+/// The attributes tree's key order (`hfs_attrkeycompare`): file id, name as
+/// binary code units, start block. Bytes after the name are ignored.
+pub fn attributes_comparator() -> Cmp {
+    fn parse(key: &[u8]) -> Result<crate::attributes::AttrKey<'_>> {
+        crate::attributes::parse_key(key).map_err(|kind| {
+            Error::Corrupt(Corruption::new(
+                "attributes B-tree",
+                Location::Unspecified,
+                kind,
+            ))
+        })
+    }
+    Box::new(|a, b| {
+        let (a, b) = (parse(a)?, parse(b)?);
+        // Big-endian code units compare like their bytes.
+        Ok(a.file_id
+            .cmp(&b.file_id)
+            .then_with(|| a.name_be.cmp(b.name_be))
+            .then_with(|| a.start_block.cmp(&b.start_block)))
+    })
+}
+
+/// An attributes-tree key (the bytes after the length field).
+fn attribute_key(file_id: u32, name: &[u16], start_block: u32) -> Vec<u8> {
+    let mut key = vec![0u8, 0];
+    key.extend_from_slice(&file_id.to_be_bytes());
+    key.extend_from_slice(&start_block.to_be_bytes());
+    key.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_be_bytes());
+    for unit in name {
+        key.extend_from_slice(&unit.to_be_bytes());
+    }
+    key
+}
+
+/// Whether `units` name one of the two private folders.
+fn is_private_name(units: &[u16]) -> bool {
+    units == FILE_PRIVATE_FOLDER.as_slice() || units == DIR_PRIVATE_FOLDER.as_slice()
+}
+
+/// True when the folder `start`, or an ancestor of it, is a private folder
+/// (a child of the root): `thread(id)` gives a folder's thread. Bounded by
+/// [`MAX_ANCESTORS`]; a longer walk is a loop in a damaged catalog.
+fn walk_private(start: u32, mut thread: impl FnMut(u32) -> Result<Option<Thread>>) -> Result<bool> {
+    let mut cur = start;
+    for _ in 0..MAX_ANCESTORS {
+        if cur <= ROOT_FOLDER_ID {
+            return Ok(false);
+        }
+        let Some(t) = thread(cur)? else {
+            return Ok(false);
+        };
+        if t.parent_id == ROOT_FOLDER_ID && is_private_name(&t.name) {
+            return Ok(true);
+        }
+        cur = t.parent_id;
+    }
+    Err(corrupt_kind(CorruptKind::LimitExceeded {
+        what: "folder depth",
+        limit: u64::from(MAX_ANCESTORS),
+    }))
+}
+
+/// A file found through its thread.
+#[derive(Clone)]
+struct FileItem {
+    id: u32,
+    key_parent: u32,
+    key_units: Vec<u16>,
+    rec: FileRecord,
+}
+
+/// A folder or a file.
+enum Item {
+    Folder(Folder),
+    File(FileItem),
+}
+
+impl Item {
+    /// The parent id and name of its own record.
+    fn key(&self) -> (u32, &[u16]) {
+        match self {
+            Item::Folder(f) => (f.key_parent, &f.key_units),
+            Item::File(f) => (f.key_parent, &f.key_units),
+        }
+    }
+}
 // ---------------------------------------------------------------------
 // Record encoders.
 // ---------------------------------------------------------------------
@@ -414,6 +517,7 @@ struct Snapshot {
     alloc: Checkpoint,
     extents: TreeCheckpoint,
     catalog: TreeCheckpoint,
+    attrs: Option<TreeCheckpoint>,
     meta: Meta,
 }
 
@@ -629,6 +733,9 @@ struct Volume {
     alloc_map: ForkMap,
     extents: TreeWriter<Cmp>,
     catalog: TreeWriter<Cmp>,
+    /// The attributes tree, and where its file is, when the volume has one.
+    attrs: Option<TreeWriter<Cmp>>,
+    attr_map: Option<ForkMap>,
     hfsx: bool,
     opts: WriteOptions,
     /// Where the alternate volume header is.
@@ -649,6 +756,7 @@ impl Volume {
             alloc: self.alloc.checkpoint(),
             extents: self.extents.checkpoint(),
             catalog: self.catalog.checkpoint(),
+            attrs: self.attrs.as_ref().map(TreeWriter::checkpoint),
             meta: self.meta.clone(),
         }
     }
@@ -657,6 +765,9 @@ impl Volume {
         self.alloc.rollback(snap.alloc);
         self.extents.rollback(snap.extents);
         self.catalog.rollback(snap.catalog);
+        if let (Some(attrs), Some(cp)) = (self.attrs.as_mut(), snap.attrs) {
+            attrs.rollback(cp);
+        }
         let regrown = snap.meta.xt != self.meta.xt || snap.meta.ct != self.meta.ct;
         self.meta = snap.meta;
         self.sync_state_bits();
@@ -749,6 +860,9 @@ impl Volume {
         write_dirty_nodes(&self.meta.area, &xt_map, &self.extents.dirty_nodes())?;
         let ct_map = self.meta.ct.map(self.meta.geometry)?;
         write_dirty_nodes(&self.meta.area, &ct_map, &self.catalog.dirty_nodes())?;
+        if let (Some(attrs), Some(map)) = (&self.attrs, &self.attr_map) {
+            write_dirty_nodes(&self.meta.area, map, &attrs.dirty_nodes())?;
+        }
         self.target.flush()?;
         // Only now are freed blocks let go: no record points at them any more.
         if self.alloc.freed_since_clean() {
@@ -774,6 +888,9 @@ impl Volume {
         self.alloc.mark_clean();
         self.extents.mark_clean();
         self.catalog.mark_clean();
+        if let Some(attrs) = self.attrs.as_mut() {
+            attrs.mark_clean();
+        }
         if regrown {
             // Best effort: the files are whole now.
             let _ = self.resync_sources();
@@ -853,21 +970,48 @@ impl Volume {
     }
 
     /// True when `folder` is one of the volume's private folders or lies in
-    /// one: nothing is created there.
+    /// one, at any depth: nothing is created, renamed or removed there.
     fn in_private(&mut self, folder: &Folder) -> Result<bool> {
-        let is_private = |units: &[u16]| {
-            units == FILE_PRIVATE_FOLDER.as_slice() || units == DIR_PRIVATE_FOLDER.as_slice()
-        };
-        if folder.key_parent == ROOT_FOLDER_ID && is_private(&folder.key_units) {
-            return Ok(true);
-        }
-        if folder.key_parent == ROOT_FOLDER_ID || folder.id == ROOT_FOLDER_ID {
+        if folder.id == ROOT_FOLDER_ID {
             return Ok(false);
         }
-        Ok(match self.thread_of(folder.key_parent)? {
-            Some(t) => t.parent_id == ROOT_FOLDER_ID && is_private(&t.name),
-            None => false,
-        })
+        self.in_private_tree(folder.id)
+    }
+
+    /// True when the folder `start`, or one of its ancestors, is a private
+    /// folder (a child of the root). Walks the folder threads up; bounded by
+    /// [`MAX_ANCESTORS`], so a loop in a damaged catalog is an error.
+    fn in_private_tree(&mut self, start: u32) -> Result<bool> {
+        walk_private(start, |id| self.thread_of(id))
+    }
+
+    /// Fails when folder `moving` is `target` or one of its ancestors, so
+    /// moving it into `target` would put it inside itself. Walks the folder
+    /// threads up from `target`, bounded like [`Self::in_private_tree`].
+    fn check_not_inside(&mut self, moving: u32, target: u32) -> Result<()> {
+        let mut cur = target;
+        for _ in 0..MAX_ANCESTORS {
+            if cur == moving {
+                return Err(refuse(
+                    "a folder cannot be moved into itself or one of its own subfolders",
+                ));
+            }
+            if cur == ROOT_FOLDER_ID {
+                return Ok(());
+            }
+            cur = match self.thread_of(cur)? {
+                Some(t) if t.kind == ThreadKind::Folder => t.parent_id,
+                _ => {
+                    return Err(corrupt_kind(CorruptKind::Other(
+                        "a folder has no folder thread",
+                    )));
+                }
+            };
+        }
+        Err(corrupt_kind(CorruptKind::LimitExceeded {
+            what: "folder depth",
+            limit: u64::from(MAX_ANCESTORS),
+        }))
     }
 
     /// The name as stored after the format's rules (design §4.1): the exact
@@ -1163,6 +1307,375 @@ impl Volume {
         Ok(NodeId(u64::from(id)))
     }
 
+    // ---- looking items up ----
+
+    /// The folder or file `node`, found through its thread.
+    fn item(&mut self, node: NodeId) -> Result<Item> {
+        let id = cnid(node)?;
+        let Some(thread) = self.thread_of(id)? else {
+            return Err(Error::NotFound { node: node.0 });
+        };
+        match thread.kind {
+            ThreadKind::Folder => self.folder(node).map(Item::Folder),
+            ThreadKind::File => {
+                match self.get_parsed(&catalog_key(thread.parent_id, &thread.name))? {
+                    Some(Parsed::Record(CatalogRecord::File(rec))) if rec.file_id == id => {
+                        Ok(Item::File(FileItem {
+                            id,
+                            key_parent: thread.parent_id,
+                            key_units: thread.name,
+                            rec,
+                        }))
+                    }
+                    _ => Err(corrupt_kind(CorruptKind::Other(
+                        "file thread names a record that is not the file",
+                    ))),
+                }
+            }
+        }
+    }
+
+    /// Refuses (with a reason, before anything is written) an item that must
+    /// not be changed: the root, anything in a private folder, a hard link, a
+    /// locked file.
+    fn check_changeable(&mut self, item: &Item) -> Result<()> {
+        match item {
+            Item::Folder(f) => {
+                if f.id == ROOT_FOLDER_ID {
+                    return Err(refuse(ROOT_REASON));
+                }
+                if self.in_private_tree(f.id)? {
+                    return Err(refuse(PRIVATE_REASON));
+                }
+            }
+            Item::File(f) => {
+                if self.in_private_tree(f.key_parent)? {
+                    return Err(refuse(PRIVATE_REASON));
+                }
+                if link_of(&f.rec).is_some() {
+                    return Err(refuse(LINK_REASON));
+                }
+                if f.rec.flags & FLAG_LOCKED != 0 {
+                    return Err(refuse(LOCKED_REASON));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// True when some catalog record has folder `id` as its parent (the
+    /// folder's own thread, keyed by its id with no name, does not count).
+    fn has_children(&mut self, id: u32) -> Result<bool> {
+        let mut found = false;
+        let mut bad = false;
+        self.catalog.scan_from(
+            &catalog_key(id, &[]),
+            &mut |key, _| match CatalogKey::parse(key) {
+                Some(k) if k.parent_id == id && k.name_be.is_empty() => ControlFlow::Continue(()),
+                Some(k) if k.parent_id == id => {
+                    found = true;
+                    ControlFlow::Break(())
+                }
+                Some(_) => ControlFlow::Break(()),
+                None => {
+                    bad = true;
+                    ControlFlow::Break(())
+                }
+            },
+        )?;
+        if bad {
+            return Err(corrupt_kind(CorruptKind::Other("a catalog key is damaged")));
+        }
+        Ok(found)
+    }
+
+    /// Rewrites the record at `key` (which compares equal to `new_key`).
+    fn replace_record(&mut self, key: &[u8], new_key: &[u8], data: &[u8]) -> Result<()> {
+        self.catalog.replace(key, new_key, data, &mut |min| {
+            grow_catalog_file(&mut self.alloc, &mut self.meta, &mut self.extents, min)
+        })
+    }
+
+    /// Valence by `valence` (+1, -1 or 0), `folderCount` by `folders` when
+    /// the folder keeps one, and both modification dates = now.
+    fn update_folder(&mut self, folder: &Folder, valence: i8, folders: i8, now: u32) -> Result<()> {
+        fn step(n: u32, by: i8) -> Result<u32> {
+            let moved = match by {
+                0 => Some(n),
+                b if b > 0 => n.checked_add(1),
+                _ => n.checked_sub(1),
+            };
+            moved.ok_or_else(|| {
+                corrupt_kind(CorruptKind::Other(
+                    "a folder's valence or folder count over- or underflows",
+                ))
+            })
+        }
+        let mut rec = folder.rec;
+        rec.valence = step(rec.valence, valence)?;
+        if rec.flags & FLAG_HAS_FOLDER_COUNT != 0 {
+            rec.folder_count = step(rec.folder_count, folders)?;
+        }
+        rec.dates.content_modified = now;
+        rec.dates.attributes_modified = now;
+        let key = catalog_key(folder.key_parent, &folder.key_units);
+        self.replace_record(&key, &key, &encode_folder(&rec))
+    }
+
+    /// `fileCount` or `folderCount` of the volume after an item was removed.
+    fn count_removed(&mut self, is_dir: bool) -> Result<()> {
+        let vh = &mut self.meta.vh;
+        let counter = if is_dir {
+            &mut vh.folder_count
+        } else {
+            &mut vh.file_count
+        };
+        *counter = counter.checked_sub(1).ok_or_else(|| {
+            corrupt_kind(CorruptKind::Other(
+                "a counter of the volume's items is already zero",
+            ))
+        })?;
+        Ok(())
+    }
+
+    // ---- rename and move ----
+
+    /// Whether renaming `node` to `new_name` in `new_parent` changes nothing:
+    /// the same folder and the same stored name. Makes the refusals first.
+    fn rename_is_noop(&mut self, node: NodeId, new_parent: NodeId, new_name: &str) -> Result<bool> {
+        let item = self.item(node)?;
+        self.check_changeable(&item)?;
+        let dest = self.folder(new_parent)?;
+        let units = self.encode_name(dest.id, new_name)?;
+        let (parent, name) = item.key();
+        Ok(parent == dest.id && name == units.as_slice())
+    }
+
+    fn do_rename(&mut self, node: NodeId, new_parent: NodeId, new_name: &str) -> Result<()> {
+        let item = self.item(node)?;
+        self.check_changeable(&item)?;
+        let dest = self.folder(new_parent)?;
+        if self.in_private(&dest)? {
+            return Err(refuse(PRIVATE_REASON));
+        }
+        let new_units = self.encode_name(dest.id, new_name)?;
+        let id = cnid(node)?;
+        let (old_parent, old_units) = {
+            let (parent, units) = item.key();
+            (parent, units.to_vec())
+        };
+        let is_dir = matches!(item, Item::Folder(_));
+        if is_dir {
+            self.check_not_inside(id, dest.id)?;
+        }
+        // A name the catalog already has in the folder, unless it is this very
+        // item under another spelling (a case-only rename on a case-insensitive
+        // volume: the same key position, the record is rewritten).
+        let new_key = catalog_key(dest.id, &new_units);
+        let old_key = catalog_key(old_parent, &old_units);
+        let mut same_slot = false;
+        if let Some(existing) = self.get_parsed(&new_key)? {
+            let existing_id = match existing {
+                Parsed::Record(CatalogRecord::Folder(f)) => f.folder_id,
+                Parsed::Record(CatalogRecord::File(f)) => f.file_id,
+                Parsed::Thread(_) => {
+                    return Err(corrupt_kind(CorruptKind::Other(
+                        "a thread record has a name key",
+                    )));
+                }
+            };
+            if existing_id != id || dest.id != old_parent {
+                return Err(Error::AlreadyExists {
+                    name: new_name.to_owned(),
+                });
+            }
+            same_slot = true;
+        }
+        let old_folder = if dest.id == old_parent {
+            dest.clone()
+        } else {
+            self.folder(NodeId(u64::from(old_parent)))?
+        };
+        self.ensure_dirty()?;
+        let now = self.now();
+
+        let (kind, data) = match &item {
+            Item::Folder(f) => {
+                let mut rec = f.rec;
+                rec.dates.attributes_modified = now;
+                (ThreadKind::Folder, encode_folder(&rec))
+            }
+            Item::File(f) => {
+                let mut rec = f.rec;
+                rec.dates.attributes_modified = now;
+                (ThreadKind::File, encode_file(&rec))
+            }
+        };
+        if same_slot {
+            self.replace_record(&old_key, &new_key, &data)?;
+        } else {
+            self.catalog.delete(&old_key)?;
+            self.insert_record(dest.id, &new_units, &data, new_name)?;
+        }
+        let thread_key = catalog_key(id, &[]);
+        let thread = encode_thread(kind, dest.id, &new_units);
+        self.replace_record(&thread_key, &thread_key, &thread)?;
+        let folder_step = i8::from(is_dir);
+        if dest.id == old_parent {
+            self.update_folder(&dest, 0, 0, now)?;
+        } else {
+            self.update_folder(&old_folder, -1, 0i8.saturating_sub(folder_step), now)?;
+            self.update_folder(&dest, 1, folder_step, now)?;
+        }
+        self.meta.vh.encodings_bitmap |= 1;
+        Ok(())
+    }
+
+    // ---- remove ----
+
+    /// The runs of the fork `fork` of file `file_id`, through the extents
+    /// tree writer.
+    fn runs_of_fork(&mut self, file_id: u32, fork: &ForkData, kind: ForkType) -> Result<ForkRuns> {
+        read_fork_runs(
+            &mut self.extents,
+            self.meta.geometry.block_size,
+            file_id,
+            kind,
+            fork,
+        )
+    }
+
+    fn do_remove(&mut self, node: NodeId) -> Result<()> {
+        let item = self.item(node)?;
+        self.check_changeable(&item)?;
+        let id = cnid(node)?;
+        let (parent_id, key_units) = {
+            let (parent, units) = item.key();
+            (parent, units.to_vec())
+        };
+        let forks = match &item {
+            Item::Folder(f) => {
+                // The valence, and the catalog itself: no record may have this
+                // folder as its parent.
+                if f.rec.valence != 0 || self.has_children(id)? {
+                    return Err(Error::NotEmpty);
+                }
+                None
+            }
+            Item::File(f) => {
+                let data = self.runs_of_fork(id, &f.rec.data_fork, ForkType::Data)?;
+                let rsrc = self.runs_of_fork(id, &f.rec.resource_fork, ForkType::Resource)?;
+                Some((data, rsrc))
+            }
+        };
+        let attrs = match self.attrs.as_mut() {
+            Some(tree) => attribute_records_of(tree, id)?,
+            None => crate::fork_write::AttributeRecords::default(),
+        };
+        let parent = self.folder(NodeId(u64::from(parent_id)))?;
+        self.ensure_dirty()?;
+        let now = self.now();
+
+        if let Some((data, rsrc)) = &forks {
+            remove_overflow_keys(&mut self.extents, &data.overflow_keys)?;
+            remove_overflow_keys(&mut self.extents, &rsrc.overflow_keys)?;
+        }
+        if let Some(tree) = self.attrs.as_mut() {
+            for key in &attrs.keys {
+                tree.delete(key)?;
+            }
+        }
+        self.catalog.delete(&catalog_key(parent_id, &key_units))?;
+        self.catalog.delete(&catalog_key(id, &[]))?;
+        let is_dir = forks.is_none();
+        self.update_folder(&parent, -1, 0i8.saturating_sub(i8::from(is_dir)), now)?;
+        self.count_removed(is_dir)?;
+        self.meta.vh.encodings_bitmap |= 1;
+        // The blocks last: the records that pointed at them are gone.
+        if let Some((data, rsrc)) = &forks {
+            self.alloc.free(&data.runs)?;
+            self.alloc.free(&rsrc.runs)?;
+        }
+        self.alloc.free(&attrs.runs)?;
+        Ok(())
+    }
+
+    // ---- overwrite ----
+
+    /// Whether the file `id` has a decmpfs attribute, through the writer's
+    /// own view of the attributes tree.
+    fn has_decmpfs(&mut self, id: u32) -> Result<bool> {
+        let Some(tree) = self.attrs.as_mut() else {
+            return Ok(false);
+        };
+        let name: Vec<u16> = crate::compression::DECMPFS_XATTR.encode_utf16().collect();
+        Ok(tree.get(&attribute_key(id, &name, 0))?.is_some())
+    }
+
+    fn do_overwrite(
+        &mut self,
+        node: NodeId,
+        data: &mut dyn Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let item = self.item(node)?;
+        let Item::File(file) = &item else {
+            return Err(refuse("folders have no data to overwrite"));
+        };
+        let file = file.clone();
+        self.check_changeable(&item)?;
+        if file.rec.bsd.owner_flags & UF_COMPRESSED != 0 || self.has_decmpfs(file.id)? {
+            return Err(refuse(COMPRESSED_REASON));
+        }
+        let geometry = self.meta.geometry;
+        let bs = u64::from(geometry.block_size);
+        let blocks = len.div_ceil(bs.max(1));
+        let free = u64::from(self.alloc.free_blocks());
+        // The old blocks are freed last, so they do not count.
+        if u32::try_from(blocks).is_err() || blocks > free {
+            return Err(Error::NoSpace {
+                needed: blocks,
+                free,
+                what: "volume full",
+            });
+        }
+        let old = self.runs_of_fork(file.id, &file.rec.data_fork, ForkType::Data)?;
+        self.ensure_dirty()?;
+
+        remove_overflow_keys(&mut self.extents, &old.overflow_keys)?;
+        // Fresh blocks: the old ones are still marked used.
+        let area = self.meta.area.clone();
+        let fork = write_new_fork(
+            &area,
+            geometry,
+            &mut self.alloc,
+            &mut self.extents,
+            file.id,
+            ForkType::Data,
+            data,
+            len,
+            progress,
+            &mut |alloc, min| grow_extents_file(alloc, &mut self.meta, min),
+        )?;
+        self.alloc.free(&old.runs)?;
+
+        let now = self.now();
+        let modified = times.modified.map_or(now, |t| self.hfs_seconds(t));
+        let mut rec = file.rec;
+        rec.data_fork = ForkData {
+            logical_size: fork.logical_size,
+            clump_size: rec.data_fork.clump_size,
+            total_blocks: fork.total_blocks,
+            extents: fork.first,
+        };
+        rec.dates.content_modified = modified;
+        rec.dates.attributes_modified = now;
+        let key = catalog_key(file.key_parent, &file.key_units);
+        self.replace_record(&key, &key, &encode_file(&rec))
+    }
+
     fn close(&mut self) -> Result<()> {
         if self.failed {
             return Err(refuse(FAILED_REASON));
@@ -1390,6 +1903,29 @@ pub fn mount_writable_with(
         .map_err(|e| tree_error("extents overflow", e))?;
     let catalog = TreeWriter::open(&reader.catalog.tree, catalog_comparator(compare))
         .map_err(|e| tree_error("catalog", e))?;
+    // The attributes tree, when there is one: its records go with the files
+    // they belong to.
+    let (attrs, attr_map) = match reader.attributes.as_ref() {
+        Some(a) => {
+            let writer = TreeWriter::open(&a.tree, attributes_comparator())
+                .map_err(|e| tree_error("attributes", e))?;
+            // Its keys are parsed with 16-bit lengths.
+            if !writer.header().rules().big_keys {
+                return Err(refuse(
+                    "the attributes B-tree has 8-bit key lengths: not one this writer can edit",
+                ));
+            }
+            let map = fork_map(
+                geometry,
+                crate::attributes::ATTRIBUTES_FILE_ID,
+                ForkType::Data,
+                &vh.attributes_file,
+                Some(&reader.extents),
+            )?;
+            (Some(writer), Some(map))
+        }
+        None => (None, None),
+    };
 
     let area = WritableSlice::new(Arc::clone(&target), 0, area_len)?;
     let meta = Meta {
@@ -1419,6 +1955,8 @@ pub fn mount_writable_with(
         alloc_map,
         extents,
         catalog,
+        attrs,
+        attr_map,
         hfsx,
         opts,
         alt_offset,
@@ -1564,49 +2102,67 @@ impl FileSystemWrite for HfsPlusWrite {
             Err(_) => return WriteSupport::none("the item is not on the volume"),
         };
         let no = |reason: &'static str| Allowed::No(Cow::Borrowed(reason));
-        let record = u32::try_from(node.0)
-            .ok()
-            .and_then(|id| reader.catalog.record(id).ok().flatten());
-        match meta.kind {
-            NodeKind::Directory => {
-                let private = u32::try_from(node.0)
-                    .ok()
-                    .and_then(|id| reader.catalog.thread(id).ok().flatten())
-                    .is_some_and(|t| {
-                        t.parent_id == ROOT_FOLDER_ID
-                            && (t.name == FILE_PRIVATE_FOLDER.as_slice()
-                                || t.name == DIR_PRIVATE_FOLDER.as_slice())
-                    });
-                let hint = if private {
-                    no(PRIVATE_REASON)
+        let id = u32::try_from(node.0).unwrap_or(0);
+        let record = reader.catalog.record(id).ok().flatten();
+        // The folder an item lives in, or the folder itself: is it, or does
+        // it lie in, a private folder?
+        let private_from =
+            |folder: u32| walk_private(folder, |id| reader.catalog.thread(id)).unwrap_or(true);
+        match (meta.kind, record) {
+            (NodeKind::Directory, _) => {
+                let root = id == ROOT_FOLDER_ID;
+                let private = !root && private_from(id);
+                let (create, change) = if root {
+                    (Allowed::Yes, no(ROOT_REASON))
+                } else if private {
+                    (no(PRIVATE_REASON), no(PRIVATE_REASON))
                 } else {
-                    no(NOT_YET)
+                    (Allowed::Yes, Allowed::Yes)
                 };
                 WriteSupport {
-                    create: if private {
-                        no(PRIVATE_REASON)
-                    } else {
-                        Allowed::Yes
-                    },
-                    rename: hint.clone(),
-                    remove: hint,
+                    create,
+                    rename: change.clone(),
+                    remove: change,
                     overwrite: no("folders have no data to overwrite"),
                 }
             }
-            _ => {
-                let reason = match record {
-                    Some(CatalogRecord::File(f)) if link_of(&f).is_some() => LINK_REASON,
-                    Some(CatalogRecord::File(f)) if f.flags & FLAG_LOCKED != 0 => LOCKED_REASON,
-                    Some(CatalogRecord::File(f)) if is_compressed(&f) => COMPRESSED_REASON,
-                    _ => NOT_YET,
+            (_, Some(CatalogRecord::File(f))) => {
+                let thread_parent = reader
+                    .catalog
+                    .thread(id)
+                    .ok()
+                    .flatten()
+                    .map(|t| t.parent_id);
+                let reason = if thread_parent.is_none_or(&private_from) {
+                    Some(PRIVATE_REASON)
+                } else if link_of(&f).is_some() {
+                    Some(LINK_REASON)
+                } else if f.flags & FLAG_LOCKED != 0 {
+                    Some(LOCKED_REASON)
+                } else {
+                    None
                 };
+                let change = || reason.map_or(Allowed::Yes, no);
+                let compressed = is_compressed(&f)
+                    || f.bsd.owner_flags & UF_COMPRESSED != 0
+                    || reader.attributes.as_ref().is_some_and(|a| {
+                        a.read_head(id, crate::compression::DECMPFS_XATTR, 0, &mut Vec::new())
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    });
                 WriteSupport {
                     create: no("only folders can hold items"),
-                    rename: no(reason),
-                    remove: no(reason),
-                    overwrite: no(reason),
+                    rename: change(),
+                    remove: change(),
+                    overwrite: match reason {
+                        Some(r) => no(r),
+                        None if compressed => no(COMPRESSED_REASON),
+                        None => Allowed::Yes,
+                    },
                 }
             }
+            _ => WriteSupport::none("the item is not a file or a folder of this volume"),
         }
     }
 
@@ -1634,21 +2190,35 @@ impl FileSystemWrite for HfsPlusWrite {
 
     fn overwrite(
         &self,
-        _node: NodeId,
-        _data: &mut dyn Read,
-        _len: u64,
-        _times: &NewTimes,
-        _progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+        node: NodeId,
+        data: &mut dyn Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<()> {
-        Err(refuse(NOT_YET))
+        let mut volume = self.lock();
+        volume.transact(&self.reader, &self.source, |v| {
+            v.do_overwrite(node, data, len, times, progress)
+        })
     }
 
-    fn rename(&self, _node: NodeId, _new_parent: NodeId, _new_name: &str) -> Result<()> {
-        Err(refuse(NOT_YET))
+    fn rename(&self, node: NodeId, new_parent: NodeId, new_name: &str) -> Result<()> {
+        let mut volume = self.lock();
+        if volume.failed {
+            return Err(refuse(FAILED_REASON));
+        }
+        // The same folder and name: nothing to write, not even a commit.
+        if volume.rename_is_noop(node, new_parent, new_name)? {
+            return Ok(());
+        }
+        volume.transact(&self.reader, &self.source, |v| {
+            v.do_rename(node, new_parent, new_name)
+        })
     }
 
-    fn remove(&self, _node: NodeId) -> Result<()> {
-        Err(refuse(NOT_YET))
+    fn remove(&self, node: NodeId) -> Result<()> {
+        let mut volume = self.lock();
+        volume.transact(&self.reader, &self.source, |v| v.do_remove(node))
     }
 
     fn check_name(&self, parent: NodeId, name: &str) -> Result<()> {

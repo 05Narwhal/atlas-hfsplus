@@ -346,18 +346,27 @@ fn run(source: &Arc<dyn BlockSource>, report: &mut CheckReport) -> Result<()> {
     }
     check_journal(&*volume, &vh, &mut forks, report);
 
+    let mut attribute_owners: HashSet<u32> = HashSet::new();
     if let Some(tree) = &attributes {
         guard(
             report,
             "attributes B-tree",
             verify_tree(tree, attribute_order),
         );
-        if let Err(e) = walk_attributes(tree, &mut forks, report) {
+        if let Err(e) = walk_attributes(tree, &mut forks, &mut attribute_owners, report) {
             report.add(format!("attributes B-tree: {e}"));
         }
     }
     if catalog_ok && extents_ok {
-        walk_catalog(&catalog, &extents, &vh, geometry, &mut forks, report)?;
+        walk_catalog(
+            &catalog,
+            &extents,
+            &vh,
+            geometry,
+            &mut forks,
+            &attribute_owners,
+            report,
+        )?;
     }
     forks.check_overflow_records(&extents, extents_ok, report)?;
     match &alloc_map {
@@ -617,7 +626,12 @@ fn owner_name(id: u32) -> String {
 
 /// Claims the blocks of attribute forks: every fork record's first eight
 /// extents and every extents record.
-fn walk_attributes(tree: &BTree, forks: &mut Forks, report: &mut CheckReport) -> Result<()> {
+fn walk_attributes(
+    tree: &BTree,
+    forks: &mut Forks,
+    owners: &mut HashSet<u32>,
+    report: &mut CheckReport,
+) -> Result<()> {
     let limit = u64::from(tree.header().leaf_records).saturating_add(1);
     let mut seen: u64 = 0;
     let mut cursor = tree.first()?;
@@ -631,6 +645,7 @@ fn walk_attributes(tree: &BTree, forks: &mut Forks, report: &mut CheckReport) ->
             report.add("an attribute record has a malformed key");
             continue;
         };
+        owners.insert(key.file_id);
         let ty = crate::bytes::be_u32(record.data, 0).unwrap_or(0);
         let record_extents = match ty {
             0x20 => record
@@ -690,6 +705,7 @@ fn walk_catalog(
     vh: &VolumeHeader,
     geometry: Geometry,
     forks: &mut Forks,
+    attribute_owners: &HashSet<u32>,
     report: &mut CheckReport,
 ) -> Result<()> {
     let mut folders: HashMap<u32, FolderInfo> = HashMap::new();
@@ -836,6 +852,11 @@ fn walk_catalog(
     for &id in threads.keys() {
         if !folders.contains_key(&id) && !files.contains_key(&id) {
             report.add(format!("the thread of id {id} belongs to no item"));
+        }
+    }
+    for &id in attribute_owners {
+        if !folders.contains_key(&id) && !files.contains_key(&id) {
+            report.add(format!("an attribute belongs to id {id}, which is no item"));
         }
     }
 

@@ -315,6 +315,240 @@ where
     })
 }
 
+/// Most overflow records one fork is read through (a guard on a loop that
+/// also ends when a record is missing; a fork cannot have more records than
+/// extents, and no real fork has a million).
+const MAX_OVERFLOW_RECORDS: u32 = 1 << 20;
+
+/// The blocks of a fork as the volume holds them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkRuns {
+    /// Every run, in fork order.
+    pub runs: Vec<Run>,
+    /// The overflow records read, as extents tree key bytes (after the
+    /// length field), in the order read.
+    pub overflow_keys: Vec<[u8; EXTENT_KEY_LEN]>,
+}
+
+fn bad_fork(file_id: u32, what: &'static str) -> Error {
+    Error::Corrupt(Corruption::new(
+        "extents overflow B-tree",
+        Location::Object(u64::from(file_id)),
+        CorruptKind::Other(what),
+    ))
+}
+
+/// Reads the runs of one fork of file `file_id` from its fork descriptor's
+/// eight extents and the overflow records of `extents`, the writer's own view
+/// of the tree (so a change made earlier in the same operation is seen).
+///
+/// The runs must add up to exactly `total_blocks`, and the content must fit
+/// them: a record that is missing or adds nothing, a fork with more blocks
+/// than its descriptor says, or a `logical_size` past the blocks is `Corrupt`.
+/// The loop is bounded by [`MAX_OVERFLOW_RECORDS`] and stops at the first
+/// record that is missing.
+pub fn read_fork_runs<C>(
+    extents: &mut TreeWriter<C>,
+    block_size: u32,
+    file_id: u32,
+    fork_type: ForkType,
+    fork: &crate::extents::ForkData,
+) -> Result<ForkRuns>
+where
+    C: Fn(&[u8], &[u8]) -> Result<Ordering>,
+{
+    let total = u64::from(fork.total_blocks);
+    let capacity = total.saturating_mul(u64::from(block_size));
+    if fork.logical_size > capacity {
+        return Err(bad_fork(
+            file_id,
+            "the fork's size is more than its blocks hold",
+        ));
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    let mut mapped: u64 = 0;
+    let mut take = |record: &[ExtentDescriptor], mapped: &mut u64| {
+        for extent in record {
+            if extent.block_count == 0 {
+                break;
+            }
+            runs.push(Run {
+                start: extent.start_block,
+                count: extent.block_count,
+            });
+            *mapped = mapped.saturating_add(u64::from(extent.block_count));
+        }
+    };
+    take(&fork.extents, &mut mapped);
+    let mut overflow_keys = Vec::new();
+    let mut guard: u32 = 0;
+    while mapped < total {
+        guard = guard.saturating_add(1);
+        if guard > MAX_OVERFLOW_RECORDS {
+            return Err(bad_fork(file_id, "fork has too many overflow records"));
+        }
+        let at = u32::try_from(mapped).map_err(|_| bad_fork(file_id, "fork is too long"))?;
+        let key = extent_key(file_id, fork_type, at);
+        let data = extents
+            .get(&key)?
+            .ok_or_else(|| bad_fork(file_id, "an overflow extent record is missing"))?;
+        let record = crate::extents::parse_extent_record(&data)
+            .ok_or_else(|| bad_fork(file_id, "an overflow extent record is too short"))?;
+        let before = mapped;
+        take(&record, &mut mapped);
+        if mapped == before {
+            return Err(bad_fork(file_id, "an overflow extent record is empty"));
+        }
+        overflow_keys.push(key);
+    }
+    if mapped != total {
+        return Err(bad_fork(
+            file_id,
+            "the fork's extents do not add up to its block count",
+        ));
+    }
+    Ok(ForkRuns {
+        runs,
+        overflow_keys,
+    })
+}
+
+/// Deletes the overflow records named by `keys` (from [`read_fork_runs`]).
+pub fn remove_overflow_keys<C>(
+    extents: &mut TreeWriter<C>,
+    keys: &[[u8; EXTENT_KEY_LEN]],
+) -> Result<()>
+where
+    C: Fn(&[u8], &[u8]) -> Result<Ordering>,
+{
+    for key in keys {
+        extents.delete(key)?;
+    }
+    Ok(())
+}
+
+/// The attributes-tree records of one catalog id, and the blocks their
+/// values hold.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AttributeRecords {
+    /// The keys of every record (the bytes after the length field), in tree
+    /// order.
+    pub keys: Vec<Vec<u8>>,
+    /// The blocks of every fork-kind (`0x20`) and extents-kind (`0x30`)
+    /// record, each extent as stored.
+    pub runs: Vec<Run>,
+}
+
+fn bad_attr(file_id: u32, what: &'static str) -> Error {
+    Error::Corrupt(Corruption::new(
+        "attributes B-tree",
+        Location::Object(u64::from(file_id)),
+        CorruptKind::Other(what),
+    ))
+}
+
+/// Finds every record of the attributes tree that belongs to `file_id`
+/// (inline `0x10`, fork `0x20` and extents `0x30` kinds), for removing the
+/// file. Nothing is changed.
+///
+/// Every record must be one of the three kinds, and for each attribute name
+/// the extents of its fork record and its extents records must add up to the
+/// block count the fork record states, or the result is `Corrupt` (a record
+/// freed on a guess could belong to another file's blocks).
+pub fn attribute_records_of<C>(attrs: &mut TreeWriter<C>, file_id: u32) -> Result<AttributeRecords>
+where
+    C: Fn(&[u8], &[u8]) -> Result<Ordering>,
+{
+    // The lowest key of the id: empty name, block 0 (pad, id, start, units).
+    let [a, b, c, d] = file_id.to_be_bytes();
+    let first = [0, 0, a, b, c, d, 0, 0, 0, 0, 0, 0];
+    let mut out = AttributeRecords::default();
+    // Per name: the block count the fork record states, and the blocks the
+    // extents of all its records add up to.
+    let mut forks: std::collections::HashMap<Vec<u8>, (Option<u32>, u64)> =
+        std::collections::HashMap::new();
+    let mut failure: Option<Error> = None;
+    attrs.scan_from(&first, &mut |key, data| {
+        let (Some(id), Some(units)) = (be_u32(key, 2), crate::bytes::be_u16(key, 10)) else {
+            failure = Some(bad_attr(file_id, "an attribute key is too short"));
+            return ControlFlow::Break(());
+        };
+        if id != file_id {
+            return ControlFlow::Break(());
+        }
+        let name = key
+            .get(12..12usize.saturating_add(usize::from(units).saturating_mul(2)))
+            .map(<[u8]>::to_vec);
+        let Some(name) = name else {
+            failure = Some(bad_attr(file_id, "an attribute name runs past its key"));
+            return ControlFlow::Break(());
+        };
+        let record_extents = match be_u32(data, 0) {
+            Some(0x10) => None,
+            Some(0x20) => {
+                let fork = data.get(8..).and_then(crate::extents::ForkData::parse);
+                let Some(fork) = fork else {
+                    failure = Some(bad_attr(file_id, "an attribute fork record is too short"));
+                    return ControlFlow::Break(());
+                };
+                forks.entry(name.clone()).or_default().0 = Some(fork.total_blocks);
+                Some(fork.extents)
+            }
+            Some(0x30) => {
+                let record = data.get(8..).and_then(crate::extents::parse_extent_record);
+                let Some(record) = record else {
+                    failure = Some(bad_attr(
+                        file_id,
+                        "an attribute extents record is too short",
+                    ));
+                    return ControlFlow::Break(());
+                };
+                Some(record)
+            }
+            _ => {
+                failure = Some(bad_attr(
+                    file_id,
+                    "an attribute record is of an unknown kind",
+                ));
+                return ControlFlow::Break(());
+            }
+        };
+        if let Some(record) = record_extents {
+            let entry = forks.entry(name).or_default();
+            for extent in record.iter().take_while(|e| e.block_count != 0) {
+                out.runs.push(Run {
+                    start: extent.start_block,
+                    count: extent.block_count,
+                });
+                entry.1 = entry.1.saturating_add(u64::from(extent.block_count));
+            }
+        }
+        out.keys.push(key.to_vec());
+        ControlFlow::Continue(())
+    })?;
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    for (stated, mapped) in forks.values() {
+        match stated {
+            Some(total) if u64::from(*total) == *mapped => {}
+            Some(_) => {
+                return Err(bad_attr(
+                    file_id,
+                    "an attribute fork's extents do not add up to its block count",
+                ));
+            }
+            None => {
+                return Err(bad_attr(
+                    file_id,
+                    "an attribute extents record has no fork record",
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

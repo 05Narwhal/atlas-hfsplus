@@ -488,6 +488,9 @@ pub struct TreeCheckpoint {
     undo_len: usize,
     header: HeaderRecord,
     file_len: u64,
+    /// Pieces of the node map at the time (a map node added since is
+    /// forgotten again).
+    segs_len: usize,
 }
 
 enum Plan {
@@ -716,6 +719,7 @@ where
             undo_len: self.undo.len(),
             header: self.header,
             file_len: self.file_len,
+            segs_len: self.segs.len(),
         }
     }
 
@@ -741,6 +745,7 @@ where
         self.header = cp.header;
         self.synced = cp.header;
         self.file_len = cp.file_len;
+        self.segs.truncate(cp.segs_len);
     }
 
     /// The changed nodes as `(byte offset in the tree file, bytes)`: new
@@ -888,6 +893,49 @@ where
                 }
             }
             n = node.forward();
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::scan`], but starts at the first record not less than
+    /// `key` (the bytes after the key length field). Bounded by the node
+    /// count.
+    pub fn scan_from(&mut self, key: &[u8], visit: Visit<'_>) -> Result<()> {
+        if self.header.root_node == 0 {
+            return Ok(());
+        }
+        let (path, _) = self.descend(key)?;
+        let step = path
+            .last()
+            .copied()
+            .ok_or_else(|| self.other(0, "descent gave no path"))?;
+        let total = self.header.total_nodes;
+        let (mut n, mut first) = (step.node, step.pos);
+        let mut hops: u32 = 0;
+        while n != 0 {
+            if hops >= total {
+                return Err(self.err(
+                    n,
+                    CorruptKind::LimitExceeded {
+                        what: "leaf chain",
+                        limit: u64::from(total),
+                    },
+                ));
+            }
+            hops = hops.saturating_add(1);
+            self.load(n)?;
+            let node = self.live(n)?;
+            if node.kind() != NodeKind::Leaf {
+                return Err(self.other(n, "leaf chain reaches a node that is not a leaf"));
+            }
+            for i in first..node.len() {
+                let rec = node.record(i)?;
+                if visit(rec.key, rec.data).is_break() {
+                    return Ok(());
+                }
+            }
+            n = node.forward();
+            first = 0;
         }
         Ok(())
     }
@@ -1363,16 +1411,19 @@ where
     }
 
     /// Takes a free node: marks it used and counts it. Grows the tree when
-    /// there is none.
+    /// there is none (which may first take a node for a new map node).
     fn alloc_node(&mut self, grow: Grow<'_>) -> Result<u32> {
-        let n = match self.find_free_node()? {
-            Some(n) => n,
-            None => {
-                self.grow_tree(grow)?;
-                self.find_free_node()?
-                    .ok_or_else(|| no_room("catalog full"))?
+        let mut found = self.find_free_node()?;
+        // Bounded: one growth can go to a map node, the next gives free
+        // nodes or fails.
+        for _ in 0..3 {
+            if found.is_some() {
+                break;
             }
-        };
+            self.grow_tree(grow)?;
+            found = self.find_free_node()?;
+        }
+        let n = found.ok_or_else(|| no_room("catalog full"))?;
         if n == 0 {
             return Err(self.other(0, "the map marks the header node free"));
         }
@@ -1426,15 +1477,13 @@ where
     }
 
     /// Makes room for more nodes: first the unused tail of the tree file,
-    /// then through `grow`. Clears the map bits of the new nodes.
+    /// then through `grow`. Clears the map bits of the new nodes. When the
+    /// node map cannot cover another node, the first new node becomes a map
+    /// node (see [`Self::add_map_node`]).
     fn grow_tree(&mut self, grow: Grow<'_>) -> Result<()> {
         let capacity =
             u32::try_from(seg_bits(&self.segs).min(u64::from(u32::MAX))).unwrap_or(u32::MAX);
         let total = self.header.total_nodes;
-        if total >= capacity {
-            // A new map node would be needed; not built yet.
-            return Err(no_room("catalog full"));
-        }
         let size = u64::from(self.header.node_size);
         let mut nodes = self.file_len.checked_div(size).unwrap_or(0);
         if nodes <= u64::from(total) {
@@ -1444,6 +1493,9 @@ where
             }
             self.file_len = new_len;
             nodes = new_len.checked_div(size).unwrap_or(0);
+        }
+        if total >= capacity {
+            return self.add_map_node(nodes);
         }
         let new_total = u32::try_from(nodes.min(u64::from(capacity))).unwrap_or(capacity);
         if new_total <= total {
@@ -1457,6 +1509,63 @@ where
             .checked_add(added)
             .ok_or_else(|| self.other(0, "free node count overflows"))?;
         self.header.total_nodes = new_total;
+        Ok(())
+    }
+
+    /// Turns node `total_nodes` (the first node past the tree) into a map
+    /// node: kind 2, height 0, one record that fills the node, linked behind
+    /// the last piece of the map (the header node or the last map node). Its
+    /// own bit is the first bit it holds, and it is set. The tree then spans
+    /// every node of the file the new map covers; those are free. `nodes` is
+    /// how many whole nodes the tree file has.
+    fn add_map_node(&mut self, nodes: u64) -> Result<()> {
+        let total = self.header.total_nodes;
+        let capacity = seg_bits(&self.segs);
+        if u64::from(total) != capacity || nodes <= u64::from(total) {
+            return Err(no_room("catalog full"));
+        }
+        let size = self.node_size();
+        let record_len = node_capacity(size, 1)
+            .filter(|&n| n > 0)
+            .ok_or_else(no_fit)?;
+        let last = *self
+            .segs
+            .last()
+            .ok_or_else(|| self.other(0, "the node map has no pieces"))?;
+        self.load(last.node)?;
+        if self.live(last.node)?.forward() != 0 {
+            // A map node already follows (unused by the tree's own count);
+            // linking over it would lose it.
+            return Err(no_room("catalog full"));
+        }
+        let mut map = vec![0u8; record_len];
+        // The map node's own bit: it is the first node it covers.
+        if let Some(first) = map.first_mut() {
+            *first = 0x80;
+        }
+        let buf = encode_node(size, NodeKind::Map, 0, 0, last.node, &[&map])?;
+        let node = Node::parse(total, buf.into_boxed_slice(), self.rules, self.structure)?;
+        let span = node
+            .record_span(0)
+            .ok_or_else(|| self.other(total, "map node has no record"))?;
+        let new_capacity = capacity.saturating_add(len64(span.len()).saturating_mul(8));
+        let new_total = u32::try_from(nodes.min(new_capacity).min(u64::from(u32::MAX)))
+            .map_err(|_| no_room("catalog full"))?;
+        // The map node is used, every other new node is free.
+        let free = self
+            .header
+            .free_nodes
+            .checked_add(new_total.saturating_sub(total).saturating_sub(1))
+            .ok_or_else(|| self.other(0, "free node count overflows"))?;
+        self.set_links(last.node, Some(total), None)?;
+        self.store(total, Body::Live(node), true);
+        self.segs.push(MapSeg {
+            node: total,
+            start: span.start,
+            len: span.len(),
+        });
+        self.header.total_nodes = new_total;
+        self.header.free_nodes = free;
         Ok(())
     }
 
@@ -2402,17 +2511,110 @@ mod tests {
         out
     }
 
+    /// A tree (empty, or with leaves) in a target that has room for `nodes`
+    /// nodes, opened over the first `len` bytes.
+    fn open_in(target: &Arc<MemTarget>, len: u64) -> BTree {
+        let slice = Slice::new(target.clone(), 0, len).unwrap();
+        BTree::open(Arc::new(slice), "test tree").unwrap()
+    }
+
     #[test]
-    fn catalog_full_when_the_map_cannot_cover_more() {
+    fn a_full_map_takes_a_map_node_and_the_tree_goes_on() {
         // 2048 nodes is all the header node's map record holds.
+        let mut image = full_tree_image(2048, 2048);
+        image.resize(2060 * usize::from(SIZE), 0);
+        let target = Arc::new(MemTarget::new(image));
+        let len = 2048 * u64::from(SIZE);
+        let mut w = TreeWriter::open(&open_in(&target, len), plain as Cmp).unwrap();
+        let mut asked = Vec::new();
+        let mut grown = len;
+        let mut grow = |min: u64| {
+            asked.push(min);
+            grown += 4 * u64::from(SIZE);
+            Ok(grown)
+        };
+        w.insert(&key(10), &data(10), &mut grow).unwrap();
+        // The hook is asked for one node, as always (the map node takes it
+        // when the map is full).
+        assert_eq!(asked, vec![u64::from(SIZE)]);
+        let hd = *w.header();
+        // Node 2048 is the map node, 2049 the leaf; two more nodes are free.
+        assert_eq!(
+            (hd.total_nodes, hd.free_nodes, hd.root_node),
+            (2052, 2, 2049)
+        );
+        for (offset, bytes) in w.dirty_nodes() {
+            target.write_at(offset, bytes).unwrap();
+        }
+        w.mark_clean();
+        let len = grown;
+        // The map node on disk: kind 2, height 0, linked from the header node.
+        let raw = target.snapshot();
+        let at = 2048 * usize::from(SIZE);
+        assert_eq!((raw[at + 8], raw[at + 9]), (2, 0));
+        assert_eq!(&raw[0..4], &2048u32.to_be_bytes());
+        assert_eq!(&raw[at..at + 4], &[0, 0, 0, 0]);
+        // A reopened writer reads the chain and keeps going.
+        let mut w = TreeWriter::open(&open_in(&target, len), plain as Cmp).unwrap();
+        for k in 2..8 {
+            w.insert(&key(k * 10), &data(k * 10), &mut no_growth)
+                .unwrap();
+        }
+        w.delete(&key(10)).unwrap();
+        assert_eq!(w.header().leaf_records, 6);
+    }
+
+    #[test]
+    fn a_tree_grows_past_the_header_map_and_back() {
+        let layout = Layout::Plus;
+        let mut image = encode_empty_tree(SIZE, 3, MAX_KEY, layout.attrs(), 0).unwrap();
+        image.resize(7000 * usize::from(SIZE), 0);
+        let target = Arc::new(MemTarget::new(image));
+        let mut len = 3 * u64::from(SIZE);
+        let mut w = TreeWriter::open(&open_in(&target, len), plain as Cmp).unwrap();
+        let mut grow = |_: u64| {
+            len += 64 * u64::from(SIZE);
+            Ok(len)
+        };
+        let keys = shuffled(40_000, 7);
+        let mut done = 0;
+        for &k in &keys {
+            w.insert(&key(k), &data(k), &mut grow).unwrap();
+            done += 1;
+            if w.header().total_nodes > 2300 {
+                break;
+            }
+        }
+        assert!(w.header().total_nodes > 2300, "keys {done}");
+        let end = w.len();
+        for (offset, bytes) in w.dirty_nodes() {
+            target.write_at(offset, bytes).unwrap();
+        }
+        w.mark_clean();
+        let stats = verify_tree(&open_in(&target, end), plain).unwrap();
+        assert_eq!(stats.map_nodes, 1);
+        assert_eq!(stats.leaf_records as usize, done);
+        // Reopen, delete every key (nodes in both map pieces are freed), and
+        // the tree is empty with only the header and the map node in use.
+        let mut w = TreeWriter::open(&open_in(&target, end), plain as Cmp).unwrap();
+        for &k in &keys[..done] {
+            w.delete(&key(k)).unwrap();
+        }
+        for (offset, bytes) in w.dirty_nodes() {
+            target.write_at(offset, bytes).unwrap();
+        }
+        let stats = verify_tree(&open_in(&target, end), plain).unwrap();
+        assert_eq!((stats.leaf_records, stats.depth), (0, 0));
+        assert_eq!(stats.free_nodes, stats.total_nodes - 2);
+    }
+
+    #[test]
+    fn a_map_node_that_cannot_be_had_leaves_the_tree_as_it_was() {
         let mut h = H::from_bytes(full_tree_image(2048, 2048));
         let before = *h.w.header();
-        let mut asked = false;
-        let mut grow = |_: u64| {
-            asked = true;
-            Ok(0)
-        };
-        let result = h.w.insert(&key(1), &data(1), &mut grow);
+        // The hook gives nothing: no node for the map node.
+        let result =
+            h.w.insert(&key(1), &data(1), &mut |_| Ok(2048 * u64::from(SIZE)));
         assert!(matches!(
             result,
             Err(Error::NoSpace {
@@ -2420,9 +2622,31 @@ mod tests {
                 ..
             })
         ));
-        assert!(!asked);
         assert!(h.w.dirty_nodes().is_empty());
         assert_eq!(*h.w.header(), before);
+        // A failed attempt after a map node was taken is rolled back too: the
+        // map node's piece is forgotten with the checkpoint.
+        let mut image = full_tree_image(2048, 2048);
+        image.resize(2100 * usize::from(SIZE), 0);
+        let target = Arc::new(MemTarget::new(image));
+        let len = 2048 * u64::from(SIZE);
+        let mut w = TreeWriter::open(&open_in(&target, len), plain as Cmp).unwrap();
+        let cp = w.checkpoint();
+        w.insert(&key(1), &data(1), &mut |_| Ok(2060 * u64::from(SIZE)))
+            .unwrap();
+        assert_eq!(w.header().total_nodes, 2060);
+        w.rollback(cp);
+        assert_eq!(w.header().total_nodes, 2048);
+        assert!(w.dirty_nodes().is_empty());
+        // Taking the map node again works the same way.
+        w.insert(&key(2), &data(2), &mut |_| Ok(2060 * u64::from(SIZE)))
+            .unwrap();
+        for (offset, bytes) in w.dirty_nodes() {
+            target.write_at(offset, bytes).unwrap();
+        }
+        let reopened =
+            TreeWriter::open(&open_in(&target, 2060 * u64::from(SIZE)), plain as Cmp).unwrap();
+        assert_eq!(reopened.header().total_nodes, 2060);
     }
 
     #[test]

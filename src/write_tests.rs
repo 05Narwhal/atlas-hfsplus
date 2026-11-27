@@ -58,6 +58,11 @@ struct Blank {
     /// Nodes in the catalog file (the header node, the root's leaf, spares).
     catalog_nodes: u32,
     catalog_clump: u32,
+    /// Nodes in an (empty) attributes file; 0 for a volume without one.
+    attr_nodes: u32,
+    /// The directory-hard-link folder (id 16) with one folder `dir_100` in it
+    /// (id 17).
+    private: bool,
 }
 
 impl Default for Blank {
@@ -68,6 +73,8 @@ impl Default for Blank {
             hfsx: None,
             catalog_nodes: 16,
             catalog_clump: 0,
+            attr_nodes: 0,
+            private: false,
         }
     }
 }
@@ -110,10 +117,12 @@ fn blank(b: &Blank) -> Vec<u8> {
     let alloc_blocks = total.div_ceil(8).div_ceil(bs);
     let ext_blocks = NODE.div_ceil(bs);
     let cat_blocks = (b.catalog_nodes as usize * NODE).div_ceil(bs);
+    let attr_blocks = (b.attr_nodes as usize * NODE).div_ceil(bs);
     let alloc_start = head;
     let ext_start = alloc_start + alloc_blocks;
     let cat_start = ext_start + ext_blocks;
-    let used_head = cat_start + cat_blocks;
+    let attr_start = cat_start + cat_blocks;
+    let used_head = attr_start + attr_blocks;
     let tail_first = (len - 1024) / bs;
     assert!(used_head < tail_first, "the blank volume is too small");
     let mut image = vec![0u8; len];
@@ -131,7 +140,7 @@ fn blank(b: &Blank) -> Vec<u8> {
     let h = HeaderRecord {
         depth: 1,
         root_node: 1,
-        leaf_records: 2,
+        leaf_records: if b.private { 6 } else { 2 },
         first_leaf: 1,
         last_leaf: 1,
         node_size: NODE as u16,
@@ -150,7 +159,7 @@ fn blank(b: &Blank) -> Vec<u8> {
     let root_flags = if b.hfsx.is_some() { 0x10 } else { 0 };
     let root = FolderRecord {
         flags: root_flags,
-        valence: 0,
+        valence: u32::from(b.private),
         folder_id: 2,
         dates: Dates {
             created: HFS_EPOCH + 1_000,
@@ -170,7 +179,7 @@ fn blank(b: &Blank) -> Vec<u8> {
         finder_flags: 0,
         finder_info: [0; 32],
         text_encoding: 0,
-        folder_count: 0,
+        folder_count: u32::from(b.private && b.hfsx.is_some()),
     };
     let even = |mut v: Vec<u8>| {
         if v.len() % 2 == 1 {
@@ -187,7 +196,29 @@ fn blank(b: &Blank) -> Vec<u8> {
         )
         .unwrap(),
     );
-    let leaf = encode_node(NODE, TreeNodeKind::Leaf, 1, 0, 0, &[&r1, &r2]).unwrap();
+    let mut records = vec![r1, r2];
+    if b.private {
+        let private_name = crate::links::DIR_PRIVATE_FOLDER.to_vec();
+        let mut sub_name = Vec::new();
+        decompose("dir_100", &mut sub_name);
+        let folder = |id: u32, valence: u32| FolderRecord {
+            valence,
+            folder_id: id,
+            folder_count: valence * u32::from(b.hfsx.is_some()),
+            ..root
+        };
+        let mut push = |parent: u32, units: &[u16], data: Vec<u8>| {
+            records.push(even(
+                leaf_record(&rules, &catalog_key(parent, units), &data).unwrap(),
+            ));
+        };
+        push(2, &private_name, encode_folder(&folder(16, 1)));
+        push(16, &[], encode_thread(ThreadKind::Folder, 2, &private_name));
+        push(16, &sub_name, encode_folder(&folder(17, 0)));
+        push(17, &[], encode_thread(ThreadKind::Folder, 16, &sub_name));
+    }
+    let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    let leaf = encode_node(NODE, TreeNodeKind::Leaf, 1, 0, 0, &refs).unwrap();
     let at = cat_start * bs;
     image[at..at + NODE].copy_from_slice(&header);
     image[at + NODE..at + 2 * NODE].copy_from_slice(&leaf);
@@ -213,7 +244,8 @@ fn blank(b: &Blank) -> Vec<u8> {
     put32(&mut vh, 52, used_head as u32);
     put32(&mut vh, 56, 65_536);
     put32(&mut vh, 60, 65_536);
-    put32(&mut vh, 64, 16);
+    put32(&mut vh, 36, if b.private { 2 } else { 0 });
+    put32(&mut vh, 64, if b.private { 18 } else { 16 });
     put32(&mut vh, 68, 1);
     let forks = [
         (
@@ -244,6 +276,20 @@ fn blank(b: &Blank) -> Vec<u8> {
             ),
         ),
     ];
+    let mut forks = forks.to_vec();
+    if b.attr_nodes > 0 {
+        let tree = encode_empty_tree(NODE as u16, b.attr_nodes, 266, 0x6, 0).unwrap();
+        image[attr_start * bs..attr_start * bs + tree.len()].copy_from_slice(&tree);
+        forks.push((
+            352,
+            fork(
+                (attr_blocks * bs) as u64,
+                0,
+                attr_start as u32,
+                attr_blocks as u32,
+            ),
+        ));
+    }
     for (at, f) in forks {
         vh[at..at + 80].copy_from_slice(&f.encode());
     }
@@ -1011,23 +1057,21 @@ fn write_support_says_what_is_allowed() {
     let (_, fs) = mount(blank(&Blank::default()));
     let d = dir(&fs, ROOT, "d");
     let f = file(&fs, d, "f", b"abc");
+    // The root takes new items and keeps its name.
     let w = fs.write_support(ROOT);
     assert!(w.create.is_yes());
     assert!(!w.rename.is_yes() && !w.remove.is_yes() && !w.overwrite.is_yes());
-    assert!(fs.write_support(d).create.is_yes());
+    // A folder can be renamed and removed, not overwritten.
+    let w = fs.write_support(d);
+    assert!(w.create.is_yes() && w.rename.is_yes() && w.remove.is_yes());
+    assert!(!w.overwrite.is_yes());
+    // A file can be renamed, removed and overwritten, and holds no items.
     let w = fs.write_support(f);
     assert!(!w.create.is_yes());
     for allowed in [&w.rename, &w.remove, &w.overwrite] {
-        assert!(!allowed.is_yes());
+        assert!(allowed.is_yes());
     }
     assert!(!fs.write_support(NodeId(9999)).create.is_yes());
-    // Not there yet: a refusal with a reason, nothing written.
-    assert!(matches!(fs.rename(f, d, "g"), Err(Error::ReadOnly { .. })));
-    assert!(matches!(fs.remove(f), Err(Error::ReadOnly { .. })));
-    assert!(matches!(
-        fs.overwrite(f, &mut &b""[..], 0, &NewTimes::default(), &mut proceed()),
-        Err(Error::ReadOnly { .. })
-    ));
     // A file is no parent, a missing node is not found.
     assert!(matches!(
         fs.create_dir(f, "x", &NewTimes::default()),
@@ -1037,6 +1081,773 @@ fn write_support_says_what_is_allowed() {
         fs.create_dir(NodeId(777), "x", &NewTimes::default()),
         Err(Error::NotFound { .. })
     ));
+}
+
+// ---------------------------------------------------------------------
+// Rename, move, remove and overwrite.
+// ---------------------------------------------------------------------
+
+use crate::attributes::fixtures::{attr_key, extents_data, fork_data, inline_data};
+use crate::btree_write::{TreeWriter, no_growth, write_dirty_nodes};
+use crate::catalog::{CatalogRecord, FileRecord, Parsed, parse_raw};
+use crate::extents::{ForkType, Geometry, fork_map};
+use crate::write::{attributes_comparator, catalog_comparator, encode_file};
+use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
+
+/// A mount whose clock the test sets.
+fn mount_clock(image: Vec<u8>) -> (Arc<MemTarget>, HfsPlusWrite, Arc<AtomicI64>) {
+    let clock = Arc::new(AtomicI64::new(NOW_UNIX));
+    let c = Arc::clone(&clock);
+    let options = WriteOptions {
+        utc_offset_secs: 0,
+        now: Arc::new(move || Timestamp::from_unix(c.load(AtomicOrdering::SeqCst), 0)),
+    };
+    let target = Arc::new(MemTarget::new(image));
+    let fs = mount_writable(target.clone(), options).expect("mount_writable");
+    (target, fs, clock)
+}
+
+fn hfs_secs(unix: i64) -> u32 {
+    (unix + 2_082_844_800) as u32
+}
+
+fn folder_record(fs: &HfsPlusWrite, node: NodeId) -> FolderRecord {
+    match fs.read().catalog.record(node.0 as u32).unwrap() {
+        Some(CatalogRecord::Folder(f)) => f,
+        other => panic!("not a folder: {other:?}"),
+    }
+}
+
+fn file_record(fs: &HfsPlusWrite, node: NodeId) -> FileRecord {
+    match fs.read().catalog.record(node.0 as u32).unwrap() {
+        Some(CatalogRecord::File(f)) => f,
+        other => panic!("not a file: {other:?}"),
+    }
+}
+
+/// Rewrites the file record `name` of folder `parent` in a clean `image`.
+fn edit_file(image: &mut Vec<u8>, parent: u32, name: &str, edit: impl FnOnce(&mut FileRecord)) {
+    let ro = crate::mount(Arc::new(MemSource::new(image.clone()))).unwrap();
+    let mut w =
+        TreeWriter::open(&ro.catalog.tree, catalog_comparator(ro.catalog.compare())).unwrap();
+    let mut units = Vec::new();
+    decompose(name, &mut units);
+    let key = catalog_key(parent, &units);
+    let data = w.get(&key).unwrap().expect("the record");
+    let Parsed::Record(CatalogRecord::File(mut f)) = parse_raw(&data).unwrap() else {
+        panic!("not a file record");
+    };
+    edit(&mut f);
+    w.replace(&key, &key, &encode_file(&f), &mut no_growth)
+        .unwrap();
+    let h = header_of(image);
+    let map = fork_map(
+        Geometry {
+            block_size: h.block_size,
+            total_blocks: h.total_blocks,
+        },
+        4,
+        ForkType::Data,
+        &h.catalog_file,
+        None,
+    )
+    .unwrap();
+    let target = MemTarget::new(std::mem::take(image));
+    write_dirty_nodes(&target, &map, &w.dirty_nodes()).unwrap();
+    *image = target.snapshot();
+}
+
+/// One attribute to put into a volume's attributes tree.
+struct Attr {
+    file: u32,
+    name: &'static str,
+    start: u32,
+    data: Vec<u8>,
+}
+
+/// Marks `blocks` used in the bitmap and the free counts of both headers.
+fn mark_used(image: &mut [u8], blocks: &[u32]) {
+    let h = header_of(image);
+    let bs = h.block_size as usize;
+    let start = h.allocation_file.extents[0].start_block as usize * bs;
+    let end = image.len();
+    for &b in blocks {
+        let at = start + b as usize / 8;
+        assert_eq!(image[at] & (0x80 >> (b % 8)), 0, "block {b} is not free");
+        image[at] |= 0x80 >> (b % 8);
+    }
+    let free = h.free_blocks - blocks.len() as u32;
+    for base in [1024, end - 1024] {
+        put32(image, base + 48, free);
+    }
+}
+
+/// Puts `attrs` into the attributes tree of a clean `image` (made with
+/// `attr_nodes`).
+fn add_attributes(image: &mut Vec<u8>, attrs: &[Attr]) {
+    let ro = crate::mount(Arc::new(MemSource::new(image.clone()))).unwrap();
+    let tree = &ro.attributes.as_ref().expect("an attributes file").tree;
+    let mut w = TreeWriter::open(tree, attributes_comparator()).unwrap();
+    for a in attrs {
+        let mut units = Vec::new();
+        decompose(a.name, &mut units);
+        w.insert(&attr_key(a.file, &units, a.start), &a.data, &mut no_growth)
+            .unwrap();
+    }
+    let h = header_of(image);
+    let map = fork_map(
+        Geometry {
+            block_size: h.block_size,
+            total_blocks: h.total_blocks,
+        },
+        8,
+        ForkType::Data,
+        &h.attributes_file,
+        None,
+    )
+    .unwrap();
+    let target = MemTarget::new(std::mem::take(image));
+    write_dirty_nodes(&target, &map, &w.dirty_nodes()).unwrap();
+    *image = target.snapshot();
+}
+
+/// `(file id, name, start block)` of every record of the attributes tree.
+fn attribute_records(image: &[u8]) -> Vec<(u32, String, u32)> {
+    let ro = crate::mount(Arc::new(MemSource::new(image.to_vec()))).unwrap();
+    let Some(attrs) = ro.attributes.as_ref() else {
+        return Vec::new();
+    };
+    let mut cursor = attrs.tree.first().unwrap();
+    let mut out = Vec::new();
+    while let Some(r) = cursor.next_record().unwrap() {
+        let key = crate::attributes::parse_key(r.key).unwrap();
+        let units: Vec<u16> = key
+            .name_be
+            .chunks(2)
+            .map(|p| u16::from_be_bytes([p[0], p[1]]))
+            .collect();
+        out.push((
+            key.file_id,
+            String::from_utf16_lossy(&units),
+            key.start_block,
+        ));
+    }
+    out
+}
+
+#[test]
+fn rename_and_move_keep_every_counter_and_touch_the_dates() {
+    for hfsx in [None, Some(0xCF), Some(0xBC)] {
+        let (target, fs, clock) = mount_clock(blank(&Blank {
+            hfsx,
+            ..Blank::default()
+        }));
+        let a = dir(&fs, ROOT, "A");
+        let b = dir(&fs, ROOT, "B");
+        let c = dir(&fs, a, "C");
+        let data = bytes_of(9000, 3);
+        let f = file(&fs, a, "f.txt", &data);
+        fs.close().unwrap();
+        let before = target.snapshot();
+        assert_clean(&before);
+
+        // The same folder and the same name: nothing is written.
+        fs.rename(f, a, "f.txt").unwrap();
+        assert_eq!(target.snapshot(), before);
+        assert!(!fs.is_dirty());
+
+        // A rename in place: the folder's date moves, the valence does not.
+        clock.store(NOW_UNIX + 100, AtomicOrdering::SeqCst);
+        fs.rename(f, a, "g.txt").unwrap();
+        assert!(fs.lookup(a, "f.txt").unwrap().is_none());
+        assert_eq!(fs.lookup(a, "g.txt").unwrap(), Some(f));
+        assert_eq!(read_all(&fs, f), data);
+        let rec = folder_record(&fs, a);
+        assert_eq!(rec.valence, 2);
+        assert_eq!(rec.dates.content_modified, hfs_secs(NOW_UNIX + 100));
+        assert_eq!(
+            file_record(&fs, f).dates.attributes_modified,
+            hfs_secs(NOW_UNIX + 100)
+        );
+        // Content and creation dates of the item are not touched.
+        assert_eq!(file_record(&fs, f).dates.created, hfs_secs(NOW_UNIX));
+        fs.close().unwrap();
+        assert_clean(&target.snapshot());
+
+        // A move to another folder: valences move, both folders get the date.
+        clock.store(NOW_UNIX + 200, AtomicOrdering::SeqCst);
+        fs.rename(f, b, "h.txt").unwrap();
+        assert_eq!(folder_record(&fs, a).valence, 1);
+        assert_eq!(folder_record(&fs, b).valence, 1);
+        assert_eq!(
+            folder_record(&fs, a).dates.content_modified,
+            hfs_secs(NOW_UNIX + 200)
+        );
+        assert_eq!(
+            folder_record(&fs, b).dates.content_modified,
+            hfs_secs(NOW_UNIX + 200)
+        );
+        assert_eq!(read_all(&fs, fs.lookup(b, "h.txt").unwrap().unwrap()), data);
+        fs.close().unwrap();
+        assert_clean(&target.snapshot());
+
+        // A folder with a subfolder moves into another, then to the root.
+        let d = dir(&fs, c, "D");
+        fs.rename(a, b, "A2").unwrap();
+        assert_eq!(fs.lookup(b, "A2").unwrap(), Some(a));
+        assert_eq!(list(&fs, a).len(), 1);
+        assert_eq!(list(&fs, c).len(), 1);
+        fs.rename(c, ROOT, "C moved").unwrap();
+        assert_eq!(fs.lookup(ROOT, "C moved").unwrap(), Some(c));
+        assert_eq!(folder_record(&fs, c).valence, 1);
+        assert_eq!(fs.lookup(c, "D").unwrap(), Some(d));
+        // Moving back and forth keeps the folder counts right (a folder count
+        // exists where the flag is set: HFSX, and what inherits from the root).
+        fs.rename(c, d, "x").unwrap_err();
+        fs.rename(d, ROOT, "D top").unwrap();
+        fs.rename(c, a, "C back").unwrap();
+        fs.close().unwrap();
+        let image = target.snapshot();
+        assert_clean(&image);
+        // The volume's totals are what they were.
+        let h = header_of(&image);
+        assert_eq!((h.file_count, h.folder_count), (1, 4));
+        // And a fresh read-only mount sees the tree.
+        let ro = crate::mount(Arc::new(MemSource::new(image))).unwrap();
+        assert_eq!(ro.lookup(a, "C back").unwrap(), Some(c));
+        assert_eq!(read_all(&ro, ro.lookup(b, "h.txt").unwrap().unwrap()), data);
+    }
+}
+
+#[test]
+fn a_case_only_rename_rewrites_in_place_on_hfsplus_and_is_a_new_key_on_binary_hfsx() {
+    for (hfsx, folds) in [(None, true), (Some(0xCF), true), (Some(0xBC), false)] {
+        let (target, fs) = mount(blank(&Blank {
+            hfsx,
+            ..Blank::default()
+        }));
+        let a = file(&fs, ROOT, "readme", b"1");
+        fs.rename(a, ROOT, "README").unwrap();
+        assert_eq!(fs.lookup(ROOT, "README").unwrap(), Some(a));
+        assert_eq!(list(&fs, ROOT).keys().collect::<Vec<_>>(), ["README"]);
+        // A second file differs by case only: a duplicate where names fold.
+        let b = file(&fs, ROOT, "b", b"2");
+        let clash = fs.rename(b, ROOT, "readme");
+        if folds {
+            assert!(matches!(clash, Err(Error::AlreadyExists { .. })));
+        } else {
+            clash.unwrap();
+            assert_eq!(list(&fs, ROOT).len(), 2);
+        }
+        // ...and a folder moves into a folder whose name folds to its own.
+        let d = dir(&fs, ROOT, "Dir");
+        fs.rename(d, ROOT, "DIR").unwrap();
+        fs.close().unwrap();
+        assert_clean(&target.snapshot());
+        let ro = crate::mount(Arc::new(MemSource::new(target.snapshot()))).unwrap();
+        assert!(ro.lookup(ROOT, "DIR").unwrap().is_some());
+    }
+}
+
+#[test]
+fn a_rename_that_cannot_happen_says_why_and_writes_nothing() {
+    let image = blank(&Blank {
+        hfsx: Some(0xCF),
+        private: true,
+        ..Blank::default()
+    });
+    // Lock one file and make another a hard link.
+    let (target, fs) = mount(image.clone());
+    file(&fs, ROOT, "locked", b"l");
+    file(&fs, ROOT, "link", b"k");
+    file(&fs, ROOT, "plain", b"p");
+    fs.close().unwrap();
+    let mut image = target.snapshot();
+    edit_file(&mut image, 2, "locked", |f| f.flags |= 0x0001);
+    edit_file(&mut image, 2, "link", |f| {
+        f.file_type = crate::links::FILE_LINK_TYPE;
+        f.creator = crate::links::FILE_LINK_CREATOR;
+        f.finder_info[..4].copy_from_slice(&f.file_type.to_be_bytes());
+        f.finder_info[4..8].copy_from_slice(&f.creator.to_be_bytes());
+    });
+    assert_clean(&image);
+    let (target, fs) = mount(image);
+    let node = |name: &str| fs.lookup(ROOT, name).unwrap().unwrap();
+    let (locked, link, plain) = (node("locked"), node("link"), node("plain"));
+    let dest = dir(&fs, ROOT, "dest");
+    fs.close().unwrap();
+    let reason = |r: atlas_fs_core::error::Result<()>| match r {
+        Err(Error::ReadOnly { reason }) => reason.into_owned(),
+        other => panic!("expected ReadOnly, got {other:?}"),
+    };
+    assert!(reason(fs.rename(locked, ROOT, "locked 2")).contains("locked"));
+    assert!(reason(fs.rename(link, dest, "link")).contains("hard link"));
+    assert!(reason(fs.rename(ROOT, dest, "root")).contains("root"));
+    assert!(reason(fs.remove(locked)).contains("locked"));
+    assert!(reason(fs.remove(link)).contains("hard link"));
+    assert!(reason(fs.remove(ROOT)).contains("root"));
+    assert!(
+        reason(fs.overwrite(
+            locked,
+            &mut &b"x"[..],
+            1,
+            &NewTimes::default(),
+            &mut proceed()
+        ))
+        .contains("locked")
+    );
+    // The private folders and what is inside them (the folder is id 16, its
+    // child 17).
+    let (private, inside) = (NodeId(16), NodeId(17));
+    assert!(reason(fs.rename(private, ROOT, "mine")).contains("private"));
+    assert!(reason(fs.rename(inside, ROOT, "dir_100")).contains("private"));
+    assert!(reason(fs.remove(inside)).contains("private"));
+    assert!(reason(fs.rename(plain, private, "plain")).contains("private"));
+    assert!(reason(fs.rename(plain, inside, "plain")).contains("private"));
+    // A folder moves into itself or a descendant: refused.
+    let outer = dir(&fs, ROOT, "outer");
+    let mid = dir(&fs, outer, "mid");
+    let leaf = dir(&fs, mid, "leaf");
+    fs.close().unwrap();
+    let before2 = target.snapshot();
+    assert!(reason(fs.rename(outer, outer, "outer")).contains("itself"));
+    assert!(reason(fs.rename(outer, leaf, "outer")).contains("itself"));
+    assert!(reason(fs.rename(mid, leaf, "mid")).contains("itself"));
+    // A file is no parent; a missing item is not found.
+    assert!(matches!(
+        fs.rename(plain, locked, "x"),
+        Err(Error::NotADirectory { .. })
+    ));
+    assert!(matches!(
+        fs.rename(NodeId(5000), ROOT, "x"),
+        Err(Error::NotFound { .. })
+    ));
+    assert!(matches!(
+        fs.remove(NodeId(5000)),
+        Err(Error::NotFound { .. })
+    ));
+    // Names: the volume's own, the invalid ones, a duplicate.
+    for bad in ["", "a:b", ".journal", "x\0y"] {
+        assert!(matches!(
+            fs.rename(plain, ROOT, bad),
+            Err(Error::InvalidName { .. })
+        ));
+    }
+    assert!(matches!(
+        fs.rename(plain, ROOT, "LINK"),
+        Err(Error::AlreadyExists { .. })
+    ));
+    // Nothing above wrote a byte (the volume stayed clean).
+    assert_eq!(target.snapshot(), before2);
+    assert!(!fs.is_dirty());
+    assert_clean(&before2);
+    // None of it blocked the allowed operations.
+    fs.rename(plain, dest, "moved").unwrap();
+    fs.remove(leaf).unwrap();
+    fs.close().unwrap();
+    assert_clean(&target.snapshot());
+}
+
+#[test]
+fn remove_frees_both_forks_every_overflow_record_and_every_attribute_of_the_file() {
+    for hfsx in [None, Some(0xBC)] {
+        let (target, fs) = mount(blank(&Blank {
+            hfsx,
+            attr_nodes: 4,
+            ..Blank::default()
+        }));
+        let start = target.snapshot();
+        assert_clean(&start);
+        let keep = file(&fs, ROOT, "keep", &bytes_of(5000, 1));
+        // A fragmented free space: 30 one-block holes, 20 of them for the file
+        // (eight extents in the record, two overflow records), ten kept free for
+        // the attributes.
+        fragment(&fs, &target, 32);
+        let victim = file(&fs, ROOT, "victim", &bytes_of(20 * 4096 - 17, 5));
+        assert_eq!(fs.extents(victim, Stream::Data).unwrap().len(), 20);
+        let free_after_create = header_of(&target.snapshot()).free_blocks;
+        fs.close().unwrap();
+        let mut image = target.snapshot();
+        let used = bitmap_of(&image);
+        let holes: Vec<u32> = (0..used.len() as u32)
+            .filter(|&b| !used[b as usize])
+            .take(10)
+            .collect();
+        assert_eq!(holes.len(), 10);
+        let id = victim.0 as u32;
+        let ext: Vec<(u32, u32)> = holes.iter().map(|&b| (b, 1)).collect();
+        // An inline attribute, a fork attribute with eight extents and an
+        // extents record for the other two, and attributes of neighbours.
+        add_attributes(
+            &mut image,
+            &[
+                Attr {
+                    file: keep.0 as u32,
+                    name: "user.keep",
+                    start: 0,
+                    data: inline_data(b"stays"),
+                },
+                Attr {
+                    file: id,
+                    name: "com.apple.FinderInfo",
+                    start: 0,
+                    data: inline_data(&[1u8; 32]),
+                },
+                Attr {
+                    file: id,
+                    name: "user.big",
+                    start: 0,
+                    data: fork_data(10 * 4096 - 5, 10, &ext[..8]),
+                },
+                Attr {
+                    file: id,
+                    name: "user.big",
+                    start: 8,
+                    data: extents_data(&ext[8..]),
+                },
+                Attr {
+                    file: id,
+                    name: "zzz",
+                    start: 0,
+                    data: inline_data(b"z"),
+                },
+                Attr {
+                    file: keep.0 as u32,
+                    name: "user.next",
+                    start: 0,
+                    data: inline_data(b"neighbour"),
+                },
+            ],
+        );
+        mark_used(&mut image, &holes);
+        assert_clean(&image);
+        let (target, fs) = mount(image.clone());
+        let free_before = header_of(&image).free_blocks;
+        assert_eq!(free_before, free_after_create - 10);
+        fs.remove(victim).unwrap();
+        fs.close().unwrap();
+        let after = target.snapshot();
+        assert_clean(&after);
+        // Every block of the file and its attributes is free again; the
+        // overflow records are gone; the neighbours' attributes remain.
+        let h = header_of(&after);
+        assert_eq!(h.free_blocks, free_before + 20 + 10);
+        assert_eq!(h.file_count, header_of(&image).file_count - 1);
+        let remaining = attribute_records(&after);
+        assert!(remaining.iter().all(|r| r.0 != id), "{remaining:?}");
+        assert_eq!(remaining.len(), 2, "{remaining:?}");
+        let ro = crate::mount(Arc::new(MemSource::new(after.clone()))).unwrap();
+        assert_eq!(ro.extents.header().leaf_records, 0);
+        assert!(ro.lookup(ROOT, "victim").unwrap().is_none());
+        assert!(ro.lookup(ROOT, "keep").unwrap().is_some());
+        let used = bitmap_of(&after);
+        for &b in &holes {
+            assert!(!used[b as usize], "attribute block {b} is still used");
+        }
+    }
+}
+
+#[test]
+fn a_damaged_attribute_fork_stops_the_remove_and_writes_nothing() {
+    let (target, fs) = mount(blank(&Blank {
+        attr_nodes: 4,
+        ..Blank::default()
+    }));
+    let victim = file(&fs, ROOT, "victim", &bytes_of(9000, 2));
+    fs.close().unwrap();
+    let mut image = target.snapshot();
+    let used = bitmap_of(&image);
+    let free: Vec<u32> = (0..used.len() as u32)
+        .filter(|&b| !used[b as usize])
+        .take(2)
+        .collect();
+    // The fork says three blocks and holds two.
+    add_attributes(
+        &mut image,
+        &[Attr {
+            file: victim.0 as u32,
+            name: "user.bad",
+            start: 0,
+            data: fork_data(3 * 4096, 3, &[(free[0], 1), (free[1], 1)]),
+        }],
+    );
+    mark_used(&mut image, &free);
+    let (target, fs) = mount(image.clone());
+    assert!(matches!(fs.remove(victim), Err(Error::Corrupt(_))));
+    assert_eq!(target.snapshot(), image);
+}
+
+#[test]
+fn remove_takes_files_and_empty_folders_and_gives_the_volume_back() {
+    for hfsx in [None, Some(0xBC)] {
+        let (target, fs) = mount(blank(&Blank {
+            hfsx,
+            ..Blank::default()
+        }));
+        fs.close().unwrap();
+        let start = target.snapshot();
+        let top = dir(&fs, ROOT, "top");
+        let sub = dir(&fs, top, "sub");
+        let f1 = file(&fs, sub, "one", &bytes_of(10_000, 1));
+        let f2 = file(&fs, top, "two", &bytes_of(0, 2));
+        let f3 = file(&fs, ROOT, "three", &bytes_of(70_000, 3));
+        assert!(matches!(fs.remove(top), Err(Error::NotEmpty)));
+        assert!(matches!(fs.remove(sub), Err(Error::NotEmpty)));
+        fs.remove(f1).unwrap();
+        fs.remove(sub).unwrap();
+        assert!(matches!(fs.metadata(sub), Err(Error::NotFound { .. })));
+        assert!(matches!(fs.remove(sub), Err(Error::NotFound { .. })));
+        fs.remove(f2).unwrap();
+        fs.remove(top).unwrap();
+        fs.remove(f3).unwrap();
+        fs.close().unwrap();
+        let end = target.snapshot();
+        assert_clean(&end);
+        // Back to the volume's counters: nothing leaked. (The next id and the
+        // write count move on.)
+        let (a, b) = (header_of(&start), header_of(&end));
+        assert_eq!(
+            (a.free_blocks, a.file_count, a.folder_count),
+            (b.free_blocks, b.file_count, b.folder_count)
+        );
+        assert_eq!(bitmap_of(&start), bitmap_of(&end));
+        assert_eq!(folder_record(&fs, ROOT).valence, 0);
+        assert!(list(&fs, ROOT).is_empty());
+    }
+}
+
+#[test]
+fn a_thousand_folders_come_and_go() {
+    let (target, fs) = mount(blank(&Blank {
+        catalog_nodes: 3,
+        total_blocks: 900,
+        ..Blank::default()
+    }));
+    let many = dir(&fs, ROOT, "Many");
+    let mut nodes = Vec::new();
+    for i in 0..1000 {
+        nodes.push(dir(&fs, many, &format!("Folder number {i:04}")));
+    }
+    fs.close().unwrap();
+    assert_clean(&target.snapshot());
+    // Every other one, then the rest, in an order that empties leaves from
+    // both ends.
+    for n in nodes.iter().step_by(2) {
+        fs.remove(*n).unwrap();
+    }
+    assert_eq!(list(&fs, many).len(), 500);
+    for n in nodes.iter().skip(1).step_by(2).rev() {
+        fs.remove(*n).unwrap();
+    }
+    fs.remove(many).unwrap();
+    fs.close().unwrap();
+    let image = target.snapshot();
+    assert_clean(&image);
+    assert_eq!(header_of(&image).folder_count, 0);
+}
+
+#[test]
+fn overwrite_replaces_the_data_fork_and_frees_the_old_blocks() {
+    let (target, fs, clock) = mount_clock(blank(&Blank::default()));
+    let keep = file(&fs, ROOT, "keep", &bytes_of(30_000, 9));
+    let f = file(&fs, ROOT, "f", &bytes_of(10_000, 1));
+    fs.close().unwrap();
+    let free0 = header_of(&target.snapshot()).free_blocks;
+    clock.store(NOW_UNIX + 50, AtomicOrdering::SeqCst);
+    // Bigger, smaller, empty, bigger again, with sizes around block bounds.
+    let mut free = free0;
+    for (i, size) in [100_000usize, 4096, 4097, 1, 0, 3 * 4096, 20_000]
+        .into_iter()
+        .enumerate()
+    {
+        let data = bytes_of(size, 20 + i as u8);
+        fs.overwrite(
+            f,
+            &mut &data[..],
+            size as u64,
+            &NewTimes::default(),
+            &mut proceed(),
+        )
+        .unwrap();
+        assert_eq!(read_all(&fs, f), data, "size {size}");
+        assert_eq!(fs.metadata(f).unwrap().size, Some(size as u64));
+        fs.close().unwrap();
+        let h = header_of(&target.snapshot());
+        let blocks = size.div_ceil(4096) as u32;
+        // The 10,000-byte file held three blocks when the run started.
+        free = free0 + 3 - blocks;
+        assert_eq!(h.free_blocks, free, "size {size}");
+        assert_clean(&target.snapshot());
+    }
+    let rec = file_record(&fs, f);
+    assert_eq!(rec.dates.content_modified, hfs_secs(NOW_UNIX + 50));
+    assert_eq!(rec.dates.attributes_modified, hfs_secs(NOW_UNIX + 50));
+    // The other file and the parent's valence are untouched.
+    assert_eq!(read_all(&fs, keep), bytes_of(30_000, 9));
+    assert_eq!(folder_record(&fs, ROOT).valence, 2);
+    assert_eq!(header_of(&target.snapshot()).free_blocks, free);
+    // A volume without room: nothing written.
+    let before = target.snapshot();
+    let want = (u64::from(free) + 20) * 4096;
+    let mut zeros = std::io::repeat(0).take(want);
+    assert!(matches!(
+        fs.overwrite(f, &mut zeros, want, &NewTimes::default(), &mut proceed()),
+        Err(Error::NoSpace { .. })
+    ));
+    assert_eq!(target.snapshot(), before);
+    // A folder has nothing to overwrite.
+    assert!(matches!(
+        fs.overwrite(ROOT, &mut &b""[..], 0, &NewTimes::default(), &mut proceed()),
+        Err(Error::ReadOnly { .. })
+    ));
+}
+
+#[test]
+fn overwrite_across_the_eight_extent_boundary_and_back() {
+    let (target, fs) = mount(blank(&Blank::default()));
+    fragment(&fs, &target, 30);
+    // 20 one-block holes: eight extents in the record and two overflow records.
+    let f = file(&fs, ROOT, "f", &bytes_of(20 * 4096, 1));
+    assert_eq!(fs.extents(f, Stream::Data).unwrap().len(), 20);
+    fs.close().unwrap();
+    assert_eq!(
+        crate::mount(Arc::new(MemSource::new(target.snapshot())))
+            .unwrap()
+            .extents
+            .header()
+            .leaf_records,
+        2
+    );
+    // The same size again: the 10 other holes take the new fork's first runs
+    // and the old blocks come free only afterwards, so it needs the space.
+    let small = bytes_of(5 * 4096 + 11, 2);
+    fs.overwrite(
+        f,
+        &mut &small[..],
+        small.len() as u64,
+        &NewTimes::default(),
+        &mut proceed(),
+    )
+    .unwrap();
+    assert_eq!(read_all(&fs, f), small);
+    fs.close().unwrap();
+    let image = target.snapshot();
+    assert_clean(&image);
+    // The overflow records of the old, longer fork are gone.
+    let ro = crate::mount(Arc::new(MemSource::new(image))).unwrap();
+    assert_eq!(ro.extents.header().leaf_records, 0);
+    // And back to 18 blocks: eight extents and an overflow record again (the
+    // freed holes are one block each).
+    let big = bytes_of(18 * 4096 - 1, 3);
+    fs.overwrite(
+        f,
+        &mut &big[..],
+        big.len() as u64,
+        &NewTimes::default(),
+        &mut proceed(),
+    )
+    .unwrap();
+    assert_eq!(read_all(&fs, f), big);
+    assert!(fs.extents(f, Stream::Data).unwrap().len() > 8);
+    fs.close().unwrap();
+    assert_clean(&target.snapshot());
+}
+
+#[test]
+fn an_overwrite_cancelled_halfway_changes_only_data_blocks_and_the_dirty_bit() {
+    let (target, fs) = mount(blank(&Blank {
+        total_blocks: 2000,
+        ..Blank::default()
+    }));
+    let f = file(&fs, ROOT, "f", &bytes_of(50_000, 1));
+    fs.close().unwrap();
+    let before = target.snapshot();
+    let used = bitmap_of(&before);
+    let data = bytes_of(3 << 20, 9);
+    let mut calls = 0;
+    let result = fs.overwrite(
+        f,
+        &mut &data[..],
+        data.len() as u64,
+        &NewTimes::default(),
+        &mut |_| {
+            calls += 1;
+            if calls == 2 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    );
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    let after = target.snapshot();
+    for at in diff(&before, &after) {
+        let in_header = (1024..1536).contains(&at);
+        assert!(
+            in_header || !used[at / 4096],
+            "byte {at} changed outside the free blocks"
+        );
+    }
+    assert_eq!(bitmap_of(&after), used);
+    assert_eq!(read_all(&fs, f), bytes_of(50_000, 1));
+    // The next operation works.
+    fs.overwrite(
+        f,
+        &mut &b"short"[..],
+        5,
+        &NewTimes::default(),
+        &mut proceed(),
+    )
+    .unwrap();
+    fs.close().unwrap();
+    assert_clean(&target.snapshot());
+}
+
+#[test]
+fn overwrite_refuses_compressed_files_and_leaves_rename_and_remove_alone() {
+    let mut image = blank(&Blank {
+        attr_nodes: 4,
+        ..Blank::default()
+    });
+    let (target, fs) = mount(image.clone());
+    let flagged = file(&fs, ROOT, "flagged", b"a");
+    let attributed = file(&fs, ROOT, "attributed", b"b");
+    fs.close().unwrap();
+    image = target.snapshot();
+    edit_file(&mut image, 2, "flagged", |f| f.bsd.owner_flags |= 0x20);
+    add_attributes(
+        &mut image,
+        &[Attr {
+            file: attributed.0 as u32,
+            name: "com.apple.decmpfs",
+            start: 0,
+            data: inline_data(&[0u8; 16]),
+        }],
+    );
+    let (target, fs) = mount(image);
+    for node in [flagged, attributed] {
+        let w = fs.write_support(node);
+        assert!(w.rename.is_yes() && w.remove.is_yes() && !w.overwrite.is_yes());
+        match fs.overwrite(
+            node,
+            &mut &b"x"[..],
+            1,
+            &NewTimes::default(),
+            &mut proceed(),
+        ) {
+            Err(Error::ReadOnly { reason }) => assert!(reason.contains("compressed")),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(!fs.is_dirty());
+    // Renamed and removed all the same; the attribute goes with the file.
+    fs.rename(attributed, ROOT, "renamed").unwrap();
+    fs.remove(attributed).unwrap();
+    fs.remove(flagged).unwrap();
+    fs.close().unwrap();
+    let image = target.snapshot();
+    assert_clean(&image);
+    assert!(attribute_records(&image).is_empty());
 }
 
 // ---------------------------------------------------------------------
@@ -1484,6 +2295,107 @@ fn harness(variant: &str, mkfs_flags: &str, fragmented: bool) {
         catalog_len(&image)
     );
 
+    let cont = || |_: u64| ControlFlow::Continue(());
+    if !fragmented {
+        // ---- rename, move, overwrite, remove ----
+        let ops = dir(&fs, ROOT, "Ops");
+        let sub = dir(&fs, ops, "Sub");
+        let inner = dir(&fs, sub, "Inner");
+        let empty = dir(&fs, ops, "Empty");
+        let data_a = bytes_of(3000, 1);
+        let data_b = bytes_of(10, 2);
+        let data_c = bytes_of(700, 3);
+        let a = file(&fs, ops, "alpha", &data_a);
+        let b = file(&fs, ops, "Beta", &data_b);
+        let c = file(&fs, inner, "deep", &data_c);
+        // In place, and case only, on files and folders.
+        fs.rename(a, ops, "Alpha two").unwrap();
+        fs.rename(b, ops, "BETA").unwrap();
+        fs.rename(sub, ops, "SUB").unwrap();
+        fs.rename(empty, ops, "EMPTY").unwrap();
+        // Accents: composed to decomposed spellings and back, then case.
+        fs.rename(b, ops, "Caf\u{e9}").unwrap();
+        fs.rename(b, ops, "Cafe\u{301}").unwrap();
+        fs.rename(b, ops, "CAF\u{c9}").unwrap();
+        fs.rename(b, ops, "Beta \u{1f600} \u{d55c}").unwrap();
+        // Moves: into a subfolder, up to the root and back, folders as well.
+        fs.rename(a, inner, "Alpha moved").unwrap();
+        fs.rename(c, ROOT, "deep in root").unwrap();
+        fs.rename(inner, ROOT, "Inner in root").unwrap();
+        fs.rename(b, ROOT, "Beta in root").unwrap();
+        fs.rename(b, ops, "BETA again").unwrap();
+        fs.rename(inner, ops, "Inner back").unwrap();
+        fs.rename(c, inner, "deep back").unwrap();
+        assert!(matches!(
+            fs.rename(ops, inner, "loop"),
+            Err(Error::ReadOnly { .. })
+        ));
+        // Overwrite: bigger, smaller, empty, bigger again.
+        let big = bytes_of(200_000, 4);
+        fs.overwrite(
+            a,
+            &mut &big[..],
+            big.len() as u64,
+            &NewTimes::default(),
+            &mut cont(),
+        )
+        .unwrap();
+        let small = bytes_of(100, 5);
+        fs.overwrite(
+            a,
+            &mut &small[..],
+            small.len() as u64,
+            &NewTimes::default(),
+            &mut cont(),
+        )
+        .unwrap();
+        fs.overwrite(c, &mut &[][..], 0, &NewTimes::default(), &mut cont())
+            .unwrap();
+        let again = bytes_of(5 * bs + 1, 6);
+        fs.overwrite(
+            c,
+            &mut &again[..],
+            again.len() as u64,
+            &NewTimes::default(),
+            &mut cont(),
+        )
+        .unwrap();
+        // Remove: an empty folder, a thousand folders made for it (in an
+        // order that empties nodes from both ends), half of the many folders.
+        fs.remove(empty).unwrap();
+        let gone = dir(&fs, ROOT, "Gone");
+        let gone_ids: Vec<NodeId> = (0..1000)
+            .map(|i| dir(&fs, gone, &format!("Doomed folder {i:04}")))
+            .collect();
+        fs.close().unwrap();
+        {
+            let source: Arc<dyn BlockSource> =
+                Arc::new(atlas_fs_core::io::file::FileSource::open(&image).unwrap());
+            let report = check(source);
+            assert!(report.is_clean(), "our checker, mid-way:\n{report}");
+        }
+        for id in gone_ids.iter().step_by(2) {
+            fs.remove(*id).unwrap();
+        }
+        for id in gone_ids.iter().skip(1).step_by(2).rev() {
+            fs.remove(*id).unwrap();
+        }
+        assert!(list(&fs, gone).is_empty());
+        fs.remove(gone).unwrap();
+        let many_ids: Vec<NodeId> = list(&fs, many).values().map(|e| e.0).collect();
+        for id in many_ids.iter().step_by(2) {
+            fs.remove(*id).unwrap();
+        }
+        assert!(matches!(fs.remove(many), Err(Error::NotEmpty)));
+        for (parent, name, data, node) in [
+            (inner, "Alpha moved", small, a),
+            (inner, "deep back", again, c),
+            (ops, "BETA again", data_b, b),
+        ] {
+            assert_eq!(fs.lookup(parent, name).unwrap(), Some(node), "{name}");
+            expected.push((parent, name.to_owned(), data));
+        }
+    }
     if fragmented {
         // One-block holes between pinned files, everything else full, then a
         // file of 20 extents: two overflow records.
@@ -1511,18 +2423,57 @@ fn harness(variant: &str, mkfs_flags: &str, fragmented: bool) {
             .find(|&s| (s..s + 2 * holes + 2).all(|b| !used(b)))
             .expect("a free run");
         let pins = dir(&fs, ROOT, "Pins");
+        let mut pinned = Vec::new();
         for i in 0..holes {
-            fs.create_pinned(pins, &format!("pin {i:03}"), (first + 2 * i + 1) as u32)
-                .unwrap();
+            pinned.push(
+                fs.create_pinned(pins, &format!("pin {i:03}"), (first + 2 * i + 1) as u32)
+                    .unwrap(),
+            );
         }
         // A filler takes everything but the holes.
         let free_now = fs.info().free_bytes.unwrap() as usize / bs;
         let filler = bytes_of((free_now - holes) * bs, 3);
-        file(&fs, ROOT, "filler", &filler);
+        let filler_node = file(&fs, ROOT, "filler", &filler);
         let data = bytes_of(20 * bs - 17, 8);
         let node = file(&fs, ROOT, "fragmented", &data);
         assert_eq!(fs.extents(node, Stream::Data).unwrap().len(), 20);
-        expected.push((ROOT, "fragmented".to_owned(), data));
+        fs.close().unwrap();
+        // Across the eight-extent boundary: shrink (the overflow records go),
+        // grow again into one-block holes (new overflow records).
+        let short = bytes_of(2 * bs, 9);
+        fs.overwrite(
+            node,
+            &mut &short[..],
+            short.len() as u64,
+            &NewTimes::default(),
+            &mut cont(),
+        )
+        .unwrap();
+        assert!(fs.extents(node, Stream::Data).unwrap().len() <= 2);
+        let wide = bytes_of(18 * bs - 3, 10);
+        fs.overwrite(
+            node,
+            &mut &wide[..],
+            wide.len() as u64,
+            &NewTimes::default(),
+            &mut cont(),
+        )
+        .unwrap();
+        assert_eq!(fs.extents(node, Stream::Data).unwrap().len(), 18);
+        expected.push((ROOT, "fragmented".to_owned(), wide));
+        // A second fragmented file with overflow records, removed again, then
+        // the filler, the pinned files and their folder.
+        let second = file(&fs, ROOT, "second", &bytes_of(10 * bs, 11));
+        assert_eq!(fs.extents(second, Stream::Data).unwrap().len(), 10);
+        fs.remove(second).unwrap();
+        fs.remove(filler_node).unwrap();
+        for id in pinned.iter().step_by(2) {
+            fs.remove(*id).unwrap();
+        }
+        for id in pinned.iter().skip(1).step_by(2) {
+            fs.remove(*id).unwrap();
+        }
+        fs.remove(pins).unwrap();
     }
     fs.close().unwrap();
     drop(fs);
@@ -1572,4 +2523,347 @@ fn fsck_hfsplus_accepts_what_the_writer_wrote_on_hfsx() {
 #[ignore = "needs WSL kali-linux with hfsprogs (fsck.hfsplus, mkfs.hfsplus)"]
 fn fsck_hfsplus_accepts_a_fragmented_file_with_overflow_extents() {
     harness("fragmented", "", true);
+}
+
+#[test]
+fn the_checker_finds_an_attribute_of_nothing() {
+    let mut image = blank(&Blank {
+        attr_nodes: 4,
+        ..Blank::default()
+    });
+    add_attributes(
+        &mut image,
+        &[Attr {
+            file: 999,
+            name: "user.orphan",
+            start: 0,
+            data: inline_data(b"x"),
+        }],
+    );
+    let report = check(Arc::new(MemSource::new(image)));
+    assert!(
+        report.problems.join("\n").contains("which is no item"),
+        "{report}"
+    );
+}
+
+/// A fresh image from `mkfs.hfsplus` (made in WSL's own /tmp, repaired once
+/// with `fsck.hfsplus -fy` as the HFSX base needs), copied into the scratch
+/// folder. Returns its path here and in WSL.
+fn base_image(variant: &str, mkfs_flags: &str, megabytes: u32) -> (std::path::PathBuf, String) {
+    let scratch = std::env::var("ATLAS_HFSPLUS_SCRATCH")
+        .map_or_else(|_| std::env::temp_dir(), std::path::PathBuf::from)
+        .join("atlas-hfsplus-c4b");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let image = scratch.join(format!("{variant}.img"));
+    let win = image.to_string_lossy().replace('\\', "/");
+    let wsl_path = wsl(&format!("wslpath -a '{win}'")).trim().to_owned();
+    let tmp = format!("/tmp/atlas-c4b-{variant}.img");
+    wsl(&format!(
+        "rm -f {tmp} && dd if=/dev/zero of={tmp} bs=1M count={megabytes} 2>/dev/null \
+         && mkfs.hfsplus {mkfs_flags} -v AtlasTest {tmp} >/dev/null && fsck.hfsplus -fy {tmp} >/dev/null; \
+         cp {tmp} '{wsl_path}'"
+    ));
+    let base = wsl(&format!("fsck.hfsplus -fn {tmp}"));
+    assert!(
+        base.contains("appears to be OK"),
+        "the base image is not clean:\n{base}"
+    );
+    (image, wsl_path)
+}
+
+/// `fsck.hfsplus -fn` on a copy of the image; panics unless it is clean.
+#[allow(clippy::print_stdout)]
+fn fsck_clean(variant: &str, wsl_path: &str) {
+    let fsck = wsl(&format!(
+        "cp '{wsl_path}' /tmp/atlas-c4b-out-{variant}.img && fsck.hfsplus -fn /tmp/atlas-c4b-out-{variant}.img; echo exit=$?"
+    ));
+    println!("{variant}: fsck.hfsplus said:\n{fsck}");
+    assert!(
+        fsck.contains("appears to be OK"),
+        "fsck.hfsplus said:\n{fsck}"
+    );
+}
+
+#[test]
+#[ignore = "needs WSL kali-linux with hfsprogs (fsck.hfsplus, mkfs.hfsplus)"]
+#[allow(clippy::print_stdout)]
+fn fsck_hfsplus_accepts_removing_files_and_folders_that_have_attributes() {
+    use atlas_fs_core::io::file::FileTarget;
+
+    // mkfs makes an (empty) attributes file when asked for one.
+    let (image, wsl_path) = base_image("attributes", "-c a=8 -n a=4096", 16);
+    let open = |image: &std::path::Path| {
+        let target: Arc<dyn BlockTarget> = Arc::new(FileTarget::open(image).unwrap());
+        mount_writable(target, WriteOptions::new(0)).expect("mount_writable")
+    };
+    let fs = open(&image);
+    let area = dir(&fs, ROOT, "Area");
+    let keeper = file(&fs, ROOT, "keeper", &bytes_of(9000, 1));
+    let victim1 = file(&fs, area, "victim one", &bytes_of(30_000, 2));
+    let victim2 = file(&fs, area, "victim two", &bytes_of(0, 3));
+    let folder = dir(&fs, area, "folder with attributes");
+    fs.close().unwrap();
+    drop(fs);
+
+    // Attributes of every kind, written with our own tree writer.
+    let mut bytes = std::fs::read(&image).unwrap();
+    let used = bitmap_of(&bytes);
+    let spare: Vec<u32> = (0..used.len() as u32)
+        .filter(|&b| !used[b as usize])
+        .take(12)
+        .collect();
+    let ext: Vec<(u32, u32)> = spare.iter().map(|&b| (b, 1)).collect();
+    let id = |n: NodeId| n.0 as u32;
+    add_attributes(
+        &mut bytes,
+        &[
+            Attr {
+                file: id(keeper),
+                name: "com.apple.FinderInfo",
+                start: 0,
+                data: inline_data(&[3u8; 32]),
+            },
+            Attr {
+                file: id(victim1),
+                name: "com.apple.FinderInfo",
+                start: 0,
+                data: inline_data(&[1u8; 32]),
+            },
+            Attr {
+                file: id(victim1),
+                name: "com.apple.metadata",
+                start: 0,
+                data: fork_data(10 * 4096 - 7, 10, &ext[..8]),
+            },
+            Attr {
+                file: id(victim1),
+                name: "com.apple.metadata",
+                start: 8,
+                data: extents_data(&ext[8..10]),
+            },
+            Attr {
+                file: id(victim1),
+                name: "com.apple.quarantine",
+                start: 0,
+                data: inline_data(b"0081;5f5e1000;Atlas;"),
+            },
+            Attr {
+                file: id(victim2),
+                name: "user.note",
+                start: 0,
+                data: inline_data(b"two"),
+            },
+            Attr {
+                file: id(folder),
+                name: "com.apple.FinderInfo",
+                start: 0,
+                data: inline_data(&[2u8; 32]),
+            },
+            Attr {
+                file: id(folder),
+                name: "user.big",
+                start: 0,
+                data: fork_data(2 * 4096, 2, &ext[10..12]),
+            },
+        ],
+    );
+    mark_used(&mut bytes, &spare);
+    flag_has_attributes(&mut bytes, id(area), "folder with attributes");
+    flag_has_attributes(&mut bytes, id(area), "victim one");
+    flag_has_attributes(&mut bytes, id(area), "victim two");
+    flag_has_attributes(&mut bytes, 2, "keeper");
+    std::fs::write(&image, &bytes).unwrap();
+    let source: Arc<dyn BlockSource> =
+        Arc::new(atlas_fs_core::io::file::FileSource::open(&image).unwrap());
+    let report = check(source);
+    assert!(report.is_clean(), "our checker, before:\n{report}");
+    fsck_clean("attributes-before", &wsl_path);
+
+    let fs = open(&image);
+    fs.remove(victim1).unwrap();
+    fs.remove(victim2).unwrap();
+    fs.remove(folder).unwrap();
+    fs.close().unwrap();
+    drop(fs);
+    let after = std::fs::read(&image).unwrap();
+    let left = attribute_records(&after);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].0, id(keeper));
+    let used = bitmap_of(&after);
+    for b in &spare {
+        assert!(!used[*b as usize], "attribute block {b} is still used");
+    }
+    let source: Arc<dyn BlockSource> =
+        Arc::new(atlas_fs_core::io::file::FileSource::open(&image).unwrap());
+    let report = check(source);
+    println!("attributes: our checker: {report}");
+    assert!(report.is_clean(), "our checker:\n{report}");
+    fsck_clean("attributes", &wsl_path);
+}
+
+/// Sets `kHFSHasAttributesMask` on the file or folder `name` of `parent` (what
+/// macOS does for an item with attributes, and `fsck_hfs` counts).
+fn flag_has_attributes(image: &mut Vec<u8>, parent: u32, name: &str) {
+    let ro = crate::mount(Arc::new(MemSource::new(image.clone()))).unwrap();
+    let mut w =
+        TreeWriter::open(&ro.catalog.tree, catalog_comparator(ro.catalog.compare())).unwrap();
+    let mut units = Vec::new();
+    decompose(name, &mut units);
+    let key = catalog_key(parent, &units);
+    let data = w.get(&key).unwrap().expect("the record");
+    let record = match parse_raw(&data).unwrap() {
+        Parsed::Record(CatalogRecord::File(mut f)) => {
+            f.flags |= 0x0004;
+            encode_file(&f)
+        }
+        Parsed::Record(CatalogRecord::Folder(mut f)) => {
+            f.flags |= 0x0004;
+            encode_folder(&f)
+        }
+        Parsed::Thread(_) => panic!("a thread"),
+    };
+    w.replace(&key, &key, &record, &mut no_growth).unwrap();
+    let h = header_of(image);
+    let map = fork_map(
+        Geometry {
+            block_size: h.block_size,
+            total_blocks: h.total_blocks,
+        },
+        4,
+        ForkType::Data,
+        &h.catalog_file,
+        None,
+    )
+    .unwrap();
+    let target = MemTarget::new(std::mem::take(image));
+    write_dirty_nodes(&target, &map, &w.dirty_nodes()).unwrap();
+    *image = target.snapshot();
+}
+
+/// A catalog past the 30,720 nodes of its header node's map: a map node.
+/// `mkfs.hfsplus` refuses catalog nodes under 4,096 bytes, so the tree has to
+/// be filled for real: names of 255 units make the records big. Runs in
+/// memory (the image is read, written through a `MemTarget`, and written back).
+#[test]
+#[ignore = "needs WSL kali-linux with hfsprogs; builds a 120 MB catalog (a minute or two)"]
+#[allow(clippy::print_stdout)]
+fn fsck_hfsplus_accepts_a_catalog_with_a_map_node() {
+    let (image, wsl_path) = base_image("map", "", 192);
+    let target = Arc::new(MemTarget::new(std::fs::read(&image).unwrap()));
+    let fs = mount_writable(target.clone(), WriteOptions::new(0)).expect("mount_writable");
+    let big = dir(&fs, ROOT, "Big");
+    let started = std::time::Instant::now();
+    let mut made = 0u32;
+    // The header node of a 4,096-byte tree maps 30,720 nodes.
+    let capacity = 30_720u32;
+    while fs.read().catalog.tree.header().total_nodes <= capacity + 40 {
+        let name = format!("{made:07}{}", "x".repeat(248));
+        dir(&fs, big, &name);
+        made += 1;
+        assert!(made < 400_000, "the catalog never reached the map's end");
+        if made.is_multiple_of(10_000) {
+            println!(
+                "map: {made} folders, {} nodes, {:?}",
+                fs.read().catalog.tree.header().total_nodes,
+                started.elapsed()
+            );
+        }
+    }
+    println!(
+        "map: {made} folders, {} nodes, {:?}",
+        fs.read().catalog.tree.header().total_nodes,
+        started.elapsed()
+    );
+    // Remove a few thousand again: nodes beyond the first map piece free up
+    // and clear their bits in the map node.
+    let listing = list(&fs, big);
+    for (_, (node, _, _)) in listing.iter().rev().take(4000) {
+        fs.remove(*node).unwrap();
+    }
+    fs.close().unwrap();
+    std::fs::write(&image, target.snapshot()).unwrap();
+    let source: Arc<dyn BlockSource> =
+        Arc::new(atlas_fs_core::io::file::FileSource::open(&image).unwrap());
+    let report = check(source);
+    println!("map: our checker: {report}");
+    assert!(report.is_clean(), "our checker:\n{report}");
+    let ro = crate::mount(Arc::new(
+        atlas_fs_core::io::file::FileSource::open(&image).unwrap(),
+    ))
+    .unwrap();
+    let stats = crate::btree_write::verify_tree(
+        &ro.catalog.tree,
+        crate::write::catalog_comparator(ro.catalog.compare()),
+    )
+    .unwrap();
+    println!("map: {stats:?}");
+    assert_eq!(stats.map_nodes, 1, "{stats:?}");
+    assert!(stats.total_nodes > capacity);
+    fsck_clean("map", &wsl_path);
+}
+
+#[test]
+fn hostile_forks_and_attributes_make_remove_and_overwrite_fail_cleanly() {
+    let (target, fs) = mount(blank(&Blank {
+        attr_nodes: 4,
+        ..Blank::default()
+    }));
+    let a = file(&fs, ROOT, "missing overflow", &bytes_of(9000, 1));
+    let b = file(&fs, ROOT, "past the end", &bytes_of(9000, 2));
+    let c = file(&fs, ROOT, "too small", &bytes_of(9000, 3));
+    let d = file(&fs, ROOT, "wild attribute", &bytes_of(9000, 4));
+    fs.close().unwrap();
+    let mut image = target.snapshot();
+    // A fork that claims blocks no overflow record describes.
+    edit_file(&mut image, 2, "missing overflow", |f| {
+        f.data_fork.total_blocks += 5;
+    });
+    // A fork whose extent lies past the end of the volume.
+    edit_file(&mut image, 2, "past the end", |f| {
+        f.data_fork.extents[0].start_block = 5_000_000;
+    });
+    // A size that the blocks cannot hold.
+    edit_file(&mut image, 2, "too small", |f| {
+        f.data_fork.logical_size = 100 * 4096;
+    });
+    // An attribute fork with an extent outside the volume.
+    add_attributes(
+        &mut image,
+        &[Attr {
+            file: d.0 as u32,
+            name: "user.wild",
+            start: 0,
+            data: fork_data(4096, 1, &[(7_000_000, 1)]),
+        }],
+    );
+    let (target, fs) = mount(image);
+    for node in [a, b, c, d] {
+        let before = folder_record(&fs, ROOT).valence;
+        let result = fs.remove(node);
+        assert!(
+            matches!(result, Err(Error::Corrupt(_) | Error::OutOfBounds { .. })),
+            "remove {node:?}: {result:?}"
+        );
+        assert_eq!(folder_record(&fs, ROOT).valence, before);
+        assert!(fs.lookup(ROOT, "missing overflow").unwrap().is_some());
+        if node != d {
+            // The same damaged fork stops an overwrite too.
+            assert!(
+                fs.overwrite(
+                    node,
+                    &mut &b"x"[..],
+                    1,
+                    &NewTimes::default(),
+                    &mut proceed()
+                )
+                .is_err()
+            );
+        }
+    }
+    // The writer is still sound: nothing failed part-way (the failures were
+    // all found before the commit), so ordinary work goes on.
+    file(&fs, ROOT, "after", b"fine");
+    fs.close().unwrap();
+    let _ = target;
 }
