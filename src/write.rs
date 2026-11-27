@@ -15,10 +15,15 @@
 //!
 //! [`mount_writable`] first does the normal read mount, then refuses with
 //! [`Error::ReadOnly`] (and a reason a person can read) when the volume is
-//! locked, journaled (until the journal writer exists), not cleanly unmounted,
-//! marked inconsistent, short of catalog ids, embedded in an HFS wrapper,
-//! longer than its target, marks free a block a special file or the volume's own
-//! areas use, or has a B-tree this writer will not edit.
+//! locked, not cleanly unmounted (a journaled volume whose journal is empty
+//! and current counts as clean), marked inconsistent, short of catalog ids,
+//! embedded in an HFS wrapper, longer than its target, marks free a block a
+//! special file or the volume's own areas use, or has a B-tree this writer
+//! will not edit. A journaled volume is refused when its journal needs
+//! replaying, is on another device, is still to be initialised, is in the old
+//! header format, or is damaged. A journal that macOS would ignore (the
+//! volume was last mounted by a non-journaling implementation) and that is not
+//! empty is reset by the first operation, before `'HFSJ'` is written.
 //!
 //! # Commit order
 //!
@@ -31,11 +36,23 @@
 //! any point leaves leaked blocks at worst, never a freed block a record still
 //! points at. The first operation after a mount (or after
 //! [`close`](FileSystemWrite::close)) clears the "unmounted cleanly" bit (8),
-//! sets `lastMountedVersion` to `'ATLS'` and writes the header before anything
-//! else. `close` flushes, sets bit 8 and writes the volume header and its
-//! alternate copy. The alternate copy is also written whenever the extents of
+//! sets `lastMountedVersion` to `'ATLS'` (`'HFSJ'` on a journaled volume) and
+//! writes the header before anything else. `close` flushes, sets bit 8 and
+//! writes the volume header and its alternate copy. The alternate copy is also written whenever the extents of
 //! the catalog or extents file change (tree growth). The attributes tree's
 //! nodes go with the catalog's.
+//!
+//! # Journaled volumes
+//!
+//! On a journaled volume a commit is: file data to new blocks -> flush -> one
+//! journal transaction holding the final bitmap pieces, every dirty node of
+//! every tree and the volume header ([`crate::journal_write`]) -> the
+//! alternate volume header when pending. A crash leaves the volume as it was or
+//! as the transaction made it (our reader and macOS replay it); the journal is
+//! empty again when the commit returns, and stays so after `close`. A
+//! transaction the journal cannot hold is `NoSpace { "journal too small" }`
+//! before any write. A journal with `JIB_NEED_INIT` set is refused (macOS
+//! creates it at its next mount), not initialised here.
 //!
 //! # Rename, remove, overwrite
 //!
@@ -76,9 +93,12 @@ use crate::fork_write::{
     EXTENTS_PER_RECORD, ForkRuns, NewFork, attribute_records_of, compare_extent_keys,
     overflow_record, read_fork_runs, remove_overflow_keys, runs_of, write_new_fork,
 };
+use crate::journal_write::{JournalWriter, Recorder};
 use crate::links::{DIR_PRIVATE_FOLDER, FILE_PRIVATE_FOLDER, link_of};
 use crate::unicode::{NameCompare, compose, decompose};
-use crate::volume_header::{VOLUME_HEADER_LEN, VOLUME_HEADER_OFFSET, VolumeHeader, locate};
+use crate::volume_header::{
+    JOURNALED_MOUNT_VERSION, VOLUME_HEADER_LEN, VOLUME_HEADER_OFFSET, VolumeHeader, locate,
+};
 use crate::{CATALOG_FILE_ID, EXTENTS_FILE_ID, HfsPlus, cnid, mount};
 
 /// `kHFSVolumeHardwareLockBit`.
@@ -97,6 +117,9 @@ pub const ATTR_SOFTWARE_LOCK: u32 = 1 << 15;
 /// `lastMountedVersion` this writer leaves: `'ATLS'`. No implementation
 /// treats it as journaling.
 pub const LAST_MOUNTED_ATLAS: u32 = 0x4154_4C53;
+/// `lastMountedVersion` this writer leaves on a journaled volume: `'HFSJ'`,
+/// so a transaction a crash interrupted is replayed by whoever mounts next.
+pub const LAST_MOUNTED_JOURNALED: u32 = JOURNALED_MOUNT_VERSION;
 
 /// Catalog record `flags` bit 4 (`kHFSHasFolderCountMask`): the folder keeps
 /// the number of its child folders in `folderCount`.
@@ -748,6 +771,12 @@ struct Volume {
     /// later operation is refused and `close` leaves the volume marked dirty
     /// (bit 8 clear), so First Aid runs on it.
     failed: bool,
+    /// The journal of a journaled volume: every commit goes through it.
+    journal: Option<JournalWriter>,
+    /// The running commit has written to the target (or tried to): a failure
+    /// from here on leaves `failed` set. A commit that fails before that (a
+    /// transaction the journal cannot hold) leaves the disk as it was.
+    touched: bool,
 }
 
 impl Volume {
@@ -781,7 +810,11 @@ impl Volume {
     fn sync_state_bits(&mut self) {
         if self.dirty {
             self.meta.vh.attributes &= !ATTR_CLEAN;
-            self.meta.vh.last_mounted_version = LAST_MOUNTED_ATLAS;
+            self.meta.vh.last_mounted_version = if self.journal.is_some() {
+                LAST_MOUNTED_JOURNALED
+            } else {
+                LAST_MOUNTED_ATLAS
+            };
         } else {
             self.meta.vh.attributes |= ATTR_CLEAN;
         }
@@ -821,9 +854,17 @@ impl Volume {
         }
         self.dirty = true;
         self.sync_state_bits();
-        let result = self
-            .write_header_at(VOLUME_HEADER_OFFSET)
-            .and_then(|()| self.target.flush());
+        let result = (|| {
+            // A stale journal (macOS would ignore it) is emptied first, or
+            // once `'HFSJ'` is written it would be replayed over our changes.
+            if let Some(journal) = self.journal.as_mut()
+                && journal.needs_reset()
+            {
+                journal.reset(&*self.target)?;
+            }
+            self.write_header_at(VOLUME_HEADER_OFFSET)?;
+            self.target.flush()
+        })();
         if result.is_err() {
             self.dirty = false;
             self.sync_state_bits();
@@ -844,6 +885,45 @@ impl Volume {
     /// lock is held, so no reader sees the disk half-written.
     fn commit(&mut self, reader: &RwLock<HfsPlus>, source: &Arc<dyn BlockSource>) -> Result<()> {
         let mut guard = reader.write().unwrap_or_else(PoisonError::into_inner);
+        let regrown = if self.journal.is_some() {
+            self.commit_journaled()?
+        } else {
+            self.touched = true;
+            self.commit_direct()?
+        };
+        self.alloc.mark_clean();
+        self.extents.mark_clean();
+        self.catalog.mark_clean();
+        if let Some(attrs) = self.attrs.as_mut() {
+            attrs.mark_clean();
+        }
+        if regrown {
+            // Best effort: the files are whole now.
+            let _ = self.resync_sources();
+        }
+        // A fresh view of what is now on disk. A failure leaves the old one
+        // (stale, not wrong about structure); the next commit tries again.
+        if let Ok(fresh) = mount(Arc::clone(source)) {
+            *guard = fresh;
+        }
+        Ok(())
+    }
+
+    /// The header fields every commit changes: the free count and allocation
+    /// hint, `writeCount`, `modifyDate`, and bit 8.
+    fn update_header_fields(&mut self) {
+        let now = self.now();
+        let vh = &mut self.meta.vh;
+        vh.free_blocks = self.alloc.free_blocks();
+        vh.next_allocation = self.alloc.hint();
+        vh.write_count = vh.write_count.wrapping_add(1);
+        vh.modify_date = now;
+        self.sync_state_bits();
+    }
+
+    /// A commit on a volume without a journal, in the order of the module
+    /// documentation. Returns whether the alternate header was written.
+    fn commit_direct(&mut self) -> Result<bool> {
         // Data blocks first.
         self.target.flush()?;
         // The bitmap with the new blocks taken and the old ones still held:
@@ -870,37 +950,55 @@ impl Volume {
             self.target.flush()?;
         }
         // The volume header.
-        let now = self.now();
-        let vh = &mut self.meta.vh;
-        vh.free_blocks = self.alloc.free_blocks();
-        vh.next_allocation = self.alloc.hint();
-        vh.write_count = vh.write_count.wrapping_add(1);
-        vh.modify_date = now;
-        self.sync_state_bits();
+        self.update_header_fields();
         self.write_header_at(VOLUME_HEADER_OFFSET)?;
         self.target.flush()?;
+        self.write_alternate_if_pending()
+    }
+
+    /// Writes the alternate volume header when a special file's extents
+    /// changed. Returns whether it did.
+    fn write_alternate_if_pending(&mut self) -> Result<bool> {
         let regrown = self.meta.alt_pending;
         if regrown {
             self.write_header_at(self.alt_offset)?;
             self.target.flush()?;
             self.meta.alt_pending = false;
         }
-        self.alloc.mark_clean();
-        self.extents.mark_clean();
-        self.catalog.mark_clean();
-        if let Some(attrs) = self.attrs.as_mut() {
-            attrs.mark_clean();
+        Ok(regrown)
+    }
+
+    /// A commit on a journaled volume (design 3.4 and 3.5): the file data is
+    /// flushed, then every metadata write (the final bitmap pieces, the dirty
+    /// nodes of every tree, the volume header) goes into one journal
+    /// transaction, so a crash leaves all of it or none. The alternate volume
+    /// header, which the journal does not cover, follows when pending. A
+    /// transaction the journal cannot hold fails before anything is written.
+    fn commit_journaled(&mut self) -> Result<bool> {
+        let recorder = Arc::new(Recorder::new(Arc::clone(&self.target)));
+        let record: &dyn BlockTarget = &*recorder;
+        for (offset, bytes) in self.alloc.dirty_pieces() {
+            write_fork_bytes(record, &self.alloc_map, offset, bytes)?;
         }
-        if regrown {
-            // Best effort: the files are whole now.
-            let _ = self.resync_sources();
+        let xt_map = self.meta.xt.map(self.meta.geometry)?;
+        write_dirty_nodes(record, &xt_map, &self.extents.dirty_nodes())?;
+        let ct_map = self.meta.ct.map(self.meta.geometry)?;
+        write_dirty_nodes(record, &ct_map, &self.catalog.dirty_nodes())?;
+        if let (Some(attrs), Some(map)) = (&self.attrs, &self.attr_map) {
+            write_dirty_nodes(record, map, &attrs.dirty_nodes())?;
         }
-        // A fresh view of what is now on disk. A failure leaves the old one
-        // (stale, not wrong about structure); the next commit tries again.
-        if let Ok(fresh) = mount(Arc::clone(source)) {
-            *guard = fresh;
-        }
-        Ok(())
+        self.update_header_fields();
+        record.write_at(VOLUME_HEADER_OFFSET, &self.meta.header_bytes())?;
+        let writes = recorder.take();
+        let Some(journal) = self.journal.as_mut() else {
+            return Err(refuse("the volume has no journal to write through"));
+        };
+        let transaction = journal.plan(&*self.target, &writes)?;
+        self.touched = true;
+        // The file data first: the transaction may point at it.
+        self.target.flush()?;
+        journal.apply(&*self.target, &transaction)?;
+        self.write_alternate_if_pending()
     }
 
     /// Runs `f`, then commits; any error puts the writer state back.
@@ -914,11 +1012,16 @@ impl Volume {
             return Err(refuse(FAILED_REASON));
         }
         let snap = self.snapshot();
+        self.touched = false;
         let result = f(self).and_then(|value| {
             self.commit(reader, source)
                 .map(|()| value)
                 .inspect_err(|_| {
-                    self.failed = true;
+                    // Only a commit that wrote something can disagree with
+                    // the state that is put back.
+                    if self.touched {
+                        self.failed = true;
+                    }
                 })
         });
         if result.is_err() {
@@ -1733,8 +1836,8 @@ pub fn mount_writable(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Resul
 /// reason when the volume must not be written (see the module documentation);
 /// nothing is written to `target` by the mount. (The classic HFS mount has an
 /// encoding argument here; HFS+ names are Unicode, so this takes the same
-/// arguments as [`mount_writable`]. The journal option arrives with the
-/// journal writer.)
+/// arguments as [`mount_writable`]. A journaled volume is written through its
+/// journal; see the module documentation for the refusals.)
 pub fn mount_writable_with(
     target: Arc<dyn BlockTarget>,
     opts: WriteOptions,
@@ -1759,10 +1862,17 @@ pub fn mount_writable_with(
     if attrs & ATTR_SOFTWARE_LOCK != 0 {
         return Err(refuse("the volume is locked by software"));
     }
-    if attrs & ATTR_JOURNALED != 0 {
-        return Err(refuse("journaled volume: writing comes in a later update"));
-    }
-    if attrs & ATTR_CLEAN == 0 {
+    // A journaled volume's journal must be one this writer can use: empty
+    // (or stale, and then reset by the first operation), in this volume,
+    // whole. The journal says what the volume's state is: bit 8 clear on a
+    // journaled volume whose journal is empty is only an interrupted mount.
+    let journal = if attrs & ATTR_JOURNALED != 0 {
+        Some(JournalWriter::open(&source, &vh)?)
+    } else {
+        None
+    };
+    let journal_is_current = journal.as_ref().is_some_and(JournalWriter::is_live);
+    if attrs & ATTR_CLEAN == 0 && !journal_is_current {
         return Err(refuse("not cleanly unmounted: run First Aid"));
     }
     if attrs & ATTR_INCONSISTENT != 0 {
@@ -1962,6 +2072,8 @@ pub fn mount_writable_with(
         alt_offset,
         dirty: false,
         failed: false,
+        journal,
+        touched: false,
     };
     Ok(HfsPlusWrite {
         volume: Mutex::new(volume),
@@ -1997,6 +2109,14 @@ impl HfsPlusWrite {
     /// [`close`](FileSystemWrite::close)): its bit 8 is clear on disk.
     pub fn is_dirty(&self) -> bool {
         self.lock().dirty
+    }
+
+    /// Tests: lets the journal's ring hold only `bytes` per transaction.
+    #[cfg(test)]
+    pub(crate) fn limit_journal_room(&self, bytes: Option<u64>) {
+        if let Some(journal) = self.lock().journal.as_mut() {
+            journal.limit_room(bytes);
+        }
     }
 
     /// Creates a one-block file at exactly `block`: a way to fragment the

@@ -35,36 +35,36 @@ use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::io::block::{BlockSource, check_range};
 
 /// `kJIJournalInFSMask`: the journal lives inside this volume.
-const JIB_IN_FS: u32 = 1;
+pub(crate) const JIB_IN_FS: u32 = 1;
 /// `kJIJournalOnOtherDeviceMask`: the journal lives on another device.
-const JIB_ON_OTHER_DEVICE: u32 = 2;
+pub(crate) const JIB_ON_OTHER_DEVICE: u32 = 2;
 /// `kJIJournalNeedInitMask`: the journal is to be initialized, not replayed.
-const JIB_NEED_INIT: u32 = 4;
+pub(crate) const JIB_NEED_INIT: u32 = 4;
 /// Bytes of the `JournalInfoBlock` read: flags, device signature, offset, size.
-const JIB_LEN: usize = 52;
+pub(crate) const JIB_LEN: usize = 52;
 
 /// `JNLx`, `JOURNAL_HEADER_MAGIC`.
-const MAGIC: u32 = 0x4A4E_4C78;
+pub(crate) const MAGIC: u32 = 0x4A4E_4C78;
 /// `JHDR`, `OLD_JOURNAL_HEADER_MAGIC`.
 const OLD_MAGIC: u32 = 0x4A48_4452;
 /// Bytes of the `journal_header` read.
-const HEADER_LEN: usize = 48;
+pub(crate) const HEADER_LEN: usize = 48;
 /// `JOURNAL_HEADER_CKSUM_SIZE`: the header bytes its checksum covers.
-const HEADER_CHECKSUM_LEN: usize = 44;
+pub(crate) const HEADER_CHECKSUM_LEN: usize = 44;
 /// Byte range of the header's checksum field.
-const HEADER_CHECKSUM_FIELD: Range<usize> = 36..40;
+pub(crate) const HEADER_CHECKSUM_FIELD: Range<usize> = 36..40;
 
 /// `BLHDR_CHECKSUM_SIZE`: the block list header bytes its checksum covers
 /// (the 16-byte header and `binfo[0]`).
-const BLHDR_LEN: usize = 32;
+pub(crate) const BLHDR_LEN: usize = 32;
 /// Byte range of the block list header's checksum field.
-const BLHDR_CHECKSUM_FIELD: Range<usize> = 8..12;
+pub(crate) const BLHDR_CHECKSUM_FIELD: Range<usize> = 8..12;
 /// Size of one `block_info`.
-const BLOCK_INFO_LEN: u64 = 16;
+pub(crate) const BLOCK_INFO_LEN: u64 = 16;
 /// `BLHDR_CHECK_CHECKSUMS`.
-const CHECK_CHECKSUMS: i32 = 1;
+pub(crate) const CHECK_CHECKSUMS: i32 = 1;
 /// `BLHDR_FIRST_HEADER`: this block list starts a transaction.
-const FIRST_HEADER: i32 = 2;
+pub(crate) const FIRST_HEADER: i32 = 2;
 /// The block number of a killed block, whose data is skipped.
 const KILLED: i64 = -1;
 
@@ -73,7 +73,7 @@ const MIN_JOURNAL_SIZE: u64 = 256 * 1024;
 /// Largest journal, and largest start and end offset, xnu accepts.
 const MAX_JOURNAL_SIZE: u64 = 1 << 30;
 /// `start` and `end` are multiples of this.
-const JOURNAL_ALIGN: u64 = 512;
+pub(crate) const JOURNAL_ALIGN: u64 = 512;
 /// Smallest `jhdr_size`.
 const MIN_JHDR_SIZE: u64 = 512;
 /// Largest `jhdr_size` (the largest sector size).
@@ -112,6 +112,18 @@ pub fn open(
     header: &VolumeHeader,
 ) -> Result<Opened> {
     let plan = plan(&*device, volume_offset, header);
+    finish(device, plan)
+}
+
+/// Replays the journal of `region_len` bytes at device byte `base`, for the
+/// writer's tests.
+#[cfg(test)]
+pub(crate) fn replay_region(
+    device: Arc<dyn BlockSource>,
+    base: u64,
+    region_len: u64,
+) -> Result<Opened> {
+    let plan = open_at(&*device, base, region_len);
     finish(device, plan)
 }
 
@@ -359,6 +371,12 @@ fn checksum(bytes: impl Iterator<Item = u8>) -> u32 {
     !fold(0, bytes)
 }
 
+/// `calc_checksum` of `bytes`: the checksum of a journal block or block list
+/// header, as the writer stores it.
+pub(crate) fn block_checksum(bytes: &[u8]) -> u32 {
+    checksum(bytes.iter().copied())
+}
+
 /// Folds `bytes` into the running state `c` of [`calc_checksum`] (before
 /// its final inversion), so a long block can be summed in pieces.
 fn fold(mut c: u32, bytes: impl Iterator<Item = u8>) -> u32 {
@@ -372,7 +390,7 @@ fn fold(mut c: u32, bytes: impl Iterator<Item = u8>) -> u32 {
 const CHECKSUM_CHUNK: u64 = 64 * 1024;
 
 /// The checksum of `bytes` with the checksum field `skip` read as zero.
-fn checksum_without(bytes: &[u8], skip: Range<usize>) -> u32 {
+pub(crate) fn checksum_without(bytes: &[u8], skip: Range<usize>) -> u32 {
     checksum(
         bytes
             .iter()
@@ -383,13 +401,13 @@ fn checksum_without(bytes: &[u8], skip: Range<usize>) -> u32 {
 
 /// The journal's byte order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Order {
+pub(crate) enum Order {
     Big,
     Little,
 }
 
 impl Order {
-    fn u16(self, b: &[u8], at: usize) -> Option<u16> {
+    pub(crate) fn u16(self, b: &[u8], at: usize) -> Option<u16> {
         let a = array::<2>(b, at)?;
         Some(match self {
             Self::Big => u16::from_be_bytes(a),
@@ -397,7 +415,7 @@ impl Order {
         })
     }
 
-    fn u32(self, b: &[u8], at: usize) -> Option<u32> {
+    pub(crate) fn u32(self, b: &[u8], at: usize) -> Option<u32> {
         let a = array::<4>(b, at)?;
         Some(match self {
             Self::Big => u32::from_be_bytes(a),
@@ -405,7 +423,7 @@ impl Order {
         })
     }
 
-    fn i32(self, b: &[u8], at: usize) -> Option<i32> {
+    pub(crate) fn i32(self, b: &[u8], at: usize) -> Option<i32> {
         let a = array::<4>(b, at)?;
         Some(match self {
             Self::Big => i32::from_be_bytes(a),
@@ -413,7 +431,7 @@ impl Order {
         })
     }
 
-    fn i64(self, b: &[u8], at: usize) -> Option<i64> {
+    pub(crate) fn i64(self, b: &[u8], at: usize) -> Option<i64> {
         let a = array::<8>(b, at)?;
         Some(match self {
             Self::Big => i64::from_be_bytes(a),
@@ -425,24 +443,26 @@ impl Order {
 /// A validated `journal_header`. Offsets are journal bytes; `start` and
 /// `end` are already wrapped (`size` becomes `jhdr_size`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Header {
-    order: Order,
+pub(crate) struct Header {
+    pub(crate) order: Order,
     /// The header used the old `JHDR` magic.
-    old_magic: bool,
+    pub(crate) old_magic: bool,
     /// The stored header checksum matched. xnu only logs a mismatch, and so
     /// does nothing here; tests read it.
-    checksum_ok: bool,
-    start: u64,
-    end: u64,
-    size: u64,
-    blhdr_size: u64,
-    jhdr_size: u64,
+    pub(crate) checksum_ok: bool,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) size: u64,
+    pub(crate) blhdr_size: u64,
+    pub(crate) jhdr_size: u64,
+    /// The next transaction's sequence number (not covered by the checksum).
+    pub(crate) sequence_num: u32,
 }
 
 impl Header {
     /// Parses the first [`HEADER_LEN`] bytes of a journal whose region (from
     /// the journal info block) is `region_len` bytes.
-    fn parse(raw: &[u8; HEADER_LEN], region_len: u64) -> Result<Self> {
+    pub(crate) fn parse(raw: &[u8; HEADER_LEN], region_len: u64) -> Result<Self> {
         let short = || {
             corrupt(
                 HEADER,
@@ -477,6 +497,7 @@ impl Header {
         let blhdr_size = i32_at(32)?;
         let stored = order.u32(raw, 36).ok_or_else(short)?;
         let jhdr_size = i32_at(40)?;
+        let sequence_num = order.u32(raw, 44).ok_or_else(short)?;
         let checksum_ok = raw
             .get(..HEADER_CHECKSUM_LEN)
             .is_some_and(|b| checksum_without(b, HEADER_CHECKSUM_FIELD) == stored);
@@ -562,6 +583,7 @@ impl Header {
             size,
             blhdr_size,
             jhdr_size,
+            sequence_num,
         })
     }
 }

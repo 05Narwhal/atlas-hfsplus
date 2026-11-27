@@ -18,293 +18,32 @@ use atlas_fs_core::fs::{
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, MemSource, MemTarget};
 
-use crate::btree::{HeaderRecord, NodeKind as TreeNodeKind};
-use crate::btree_write::{
-    encode_empty_tree, encode_header_node, encode_node, leaf_record, set_map_bit,
-};
-use crate::catalog::{BsdInfo, Dates, FolderRecord, ThreadKind};
+use crate::catalog::FolderRecord;
 use crate::check::check;
-use crate::extents::{ExtentDescriptor, ForkData};
+use crate::extents::ForkData;
+use crate::test_blank::{Blank, HFS_EPOCH, NODE, blank, get32, put16, put32};
 use crate::unicode::decompose;
 use crate::volume_header::VolumeHeader;
-use crate::write::{
-    HfsPlusWrite, WriteOptions, catalog_key, encode_folder, encode_thread, mount_writable,
-};
+use crate::write::{HfsPlusWrite, WriteOptions, catalog_key, encode_folder, mount_writable};
 
-const ROOT: NodeId = NodeId(2);
+pub(crate) const ROOT: NodeId = NodeId(2);
 /// The fixed clock of the tests.
 const NOW_UNIX: i64 = 1_700_000_000;
-const NODE: usize = 4096;
-const HFS_EPOCH: u32 = 2_082_844_800;
 
-fn opts() -> WriteOptions {
+pub(crate) fn opts() -> WriteOptions {
     WriteOptions {
         utc_offset_secs: 0,
         now: Arc::new(|| Timestamp::from_unix(NOW_UNIX, 0)),
     }
 }
 
-// ---------------------------------------------------------------------
-// A blank volume.
-// ---------------------------------------------------------------------
-
-/// What [`blank`] builds.
-#[derive(Clone)]
-struct Blank {
-    block_size: u32,
-    total_blocks: u32,
-    /// `Some(0xCF)` or `Some(0xBC)`: an HFSX volume.
-    hfsx: Option<u8>,
-    /// Nodes in the catalog file (the header node, the root's leaf, spares).
-    catalog_nodes: u32,
-    catalog_clump: u32,
-    /// Nodes in an (empty) attributes file; 0 for a volume without one.
-    attr_nodes: u32,
-    /// The directory-hard-link folder (id 16) with one folder `dir_100` in it
-    /// (id 17).
-    private: bool,
-}
-
-impl Default for Blank {
-    fn default() -> Self {
-        Self {
-            block_size: 4096,
-            total_blocks: 600,
-            hfsx: None,
-            catalog_nodes: 16,
-            catalog_clump: 0,
-            attr_nodes: 0,
-            private: false,
-        }
-    }
-}
-
-fn put32(b: &mut [u8], at: usize, v: u32) {
-    b[at..at + 4].copy_from_slice(&v.to_be_bytes());
-}
-
-fn put16(b: &mut [u8], at: usize, v: u16) {
-    b[at..at + 2].copy_from_slice(&v.to_be_bytes());
-}
-
-fn get32(b: &[u8], at: usize) -> u32 {
-    u32::from_be_bytes(b[at..at + 4].try_into().unwrap())
-}
-
-fn fork(logical: u64, clump: u32, start: u32, blocks: u32) -> ForkData {
-    let mut f = ForkData {
-        logical_size: logical,
-        clump_size: clump,
-        total_blocks: blocks,
-        extents: [ExtentDescriptor::default(); 8],
-    };
-    f.extents[0] = ExtentDescriptor {
-        start_block: start,
-        block_count: blocks,
-    };
-    f
-}
-
-/// A consistent, clean, empty volume (just the root folder), the way
-/// `mkfs.hfsplus` lays one out: boot blocks and header, the allocation file,
-/// the extents tree, the catalog, free space, the last blocks for the alternate
-/// header.
-fn blank(b: &Blank) -> Vec<u8> {
-    let bs = b.block_size as usize;
-    let total = b.total_blocks as usize;
-    let len = bs * total;
-    let head = 1536usize.div_ceil(bs);
-    let alloc_blocks = total.div_ceil(8).div_ceil(bs);
-    let ext_blocks = NODE.div_ceil(bs);
-    let cat_blocks = (b.catalog_nodes as usize * NODE).div_ceil(bs);
-    let attr_blocks = (b.attr_nodes as usize * NODE).div_ceil(bs);
-    let alloc_start = head;
-    let ext_start = alloc_start + alloc_blocks;
-    let cat_start = ext_start + ext_blocks;
-    let attr_start = cat_start + cat_blocks;
-    let used_head = attr_start + attr_blocks;
-    let tail_first = (len - 1024) / bs;
-    assert!(used_head < tail_first, "the blank volume is too small");
-    let mut image = vec![0u8; len];
-
-    // The extents tree: empty.
-    let ext_nodes = (ext_blocks * bs / NODE) as u32;
-    let tree = encode_empty_tree(NODE as u16, ext_nodes, 10, 0x2, 0).unwrap();
-    image[ext_start * bs..ext_start * bs + tree.len()].copy_from_slice(&tree);
-
-    // The catalog: header node, the root's leaf (node 1), free nodes.
-    let mut name = Vec::new();
-    decompose("Atlas", &mut name);
-    let compare_type = b.hfsx.unwrap_or(0);
-    let cat_nodes = b.catalog_nodes;
-    let h = HeaderRecord {
-        depth: 1,
-        root_node: 1,
-        leaf_records: if b.private { 6 } else { 2 },
-        first_leaf: 1,
-        last_leaf: 1,
-        node_size: NODE as u16,
-        max_key_length: 516,
-        total_nodes: cat_nodes,
-        free_nodes: cat_nodes - 2,
-        btree_type: 0,
-        key_compare_type: compare_type,
-        attributes: 0x6,
-    };
-    let mut header = encode_header_node(&h).unwrap();
-    for n in 2..cat_nodes as usize {
-        set_map_bit(&mut header, n, false).unwrap();
-    }
-    let rules = h.rules();
-    let root_flags = if b.hfsx.is_some() { 0x10 } else { 0 };
-    let root = FolderRecord {
-        flags: root_flags,
-        valence: u32::from(b.private),
-        folder_id: 2,
-        dates: Dates {
-            created: HFS_EPOCH + 1_000,
-            content_modified: HFS_EPOCH + 1_000,
-            attributes_modified: HFS_EPOCH + 1_000,
-            accessed: HFS_EPOCH + 1_000,
-            backed_up: 0,
-        },
-        bsd: BsdInfo {
-            owner_id: 0,
-            group_id: 0,
-            admin_flags: 0,
-            owner_flags: 0,
-            file_mode: 0o040_755,
-            special: 0,
-        },
-        finder_flags: 0,
-        finder_info: [0; 32],
-        text_encoding: 0,
-        folder_count: u32::from(b.private && b.hfsx.is_some()),
-    };
-    let even = |mut v: Vec<u8>| {
-        if v.len() % 2 == 1 {
-            v.push(0);
-        }
-        v
-    };
-    let r1 = even(leaf_record(&rules, &catalog_key(1, &name), &encode_folder(&root)).unwrap());
-    let r2 = even(
-        leaf_record(
-            &rules,
-            &catalog_key(2, &[]),
-            &encode_thread(ThreadKind::Folder, 1, &name),
-        )
-        .unwrap(),
-    );
-    let mut records = vec![r1, r2];
-    if b.private {
-        let private_name = crate::links::DIR_PRIVATE_FOLDER.to_vec();
-        let mut sub_name = Vec::new();
-        decompose("dir_100", &mut sub_name);
-        let folder = |id: u32, valence: u32| FolderRecord {
-            valence,
-            folder_id: id,
-            folder_count: valence * u32::from(b.hfsx.is_some()),
-            ..root
-        };
-        let mut push = |parent: u32, units: &[u16], data: Vec<u8>| {
-            records.push(even(
-                leaf_record(&rules, &catalog_key(parent, units), &data).unwrap(),
-            ));
-        };
-        push(2, &private_name, encode_folder(&folder(16, 1)));
-        push(16, &[], encode_thread(ThreadKind::Folder, 2, &private_name));
-        push(16, &sub_name, encode_folder(&folder(17, 0)));
-        push(17, &[], encode_thread(ThreadKind::Folder, 16, &sub_name));
-    }
-    let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
-    let leaf = encode_node(NODE, TreeNodeKind::Leaf, 1, 0, 0, &refs).unwrap();
-    let at = cat_start * bs;
-    image[at..at + NODE].copy_from_slice(&header);
-    image[at + NODE..at + 2 * NODE].copy_from_slice(&leaf);
-
-    // The bitmap.
-    let bitmap = alloc_start * bs;
-    for block in (0..used_head).chain(tail_first..total) {
-        image[bitmap + block / 8] |= 0x80 >> (block % 8);
-    }
-    let used = used_head + (total - tail_first);
-
-    // The volume header.
-    let mut vh = vec![0u8; 512];
-    vh[0..2].copy_from_slice(if b.hfsx.is_some() { b"HX" } else { b"H+" });
-    put16(&mut vh, 2, if b.hfsx.is_some() { 5 } else { 4 });
-    put32(&mut vh, 4, 1 << 8);
-    put32(&mut vh, 8, 0x382E_3000);
-    put32(&mut vh, 16, HFS_EPOCH + 500);
-    put32(&mut vh, 20, HFS_EPOCH + 1_000);
-    put32(&mut vh, 40, b.block_size);
-    put32(&mut vh, 44, b.total_blocks);
-    put32(&mut vh, 48, (total - used) as u32);
-    put32(&mut vh, 52, used_head as u32);
-    put32(&mut vh, 56, 65_536);
-    put32(&mut vh, 60, 65_536);
-    put32(&mut vh, 36, if b.private { 2 } else { 0 });
-    put32(&mut vh, 64, if b.private { 18 } else { 16 });
-    put32(&mut vh, 68, 1);
-    let forks = [
-        (
-            112,
-            fork(
-                (alloc_blocks * bs) as u64,
-                0,
-                alloc_start as u32,
-                alloc_blocks as u32,
-            ),
-        ),
-        (
-            192,
-            fork(
-                (ext_blocks * bs) as u64,
-                0,
-                ext_start as u32,
-                ext_blocks as u32,
-            ),
-        ),
-        (
-            272,
-            fork(
-                (cat_blocks * bs) as u64,
-                b.catalog_clump,
-                cat_start as u32,
-                cat_blocks as u32,
-            ),
-        ),
-    ];
-    let mut forks = forks.to_vec();
-    if b.attr_nodes > 0 {
-        let tree = encode_empty_tree(NODE as u16, b.attr_nodes, 266, 0x6, 0).unwrap();
-        image[attr_start * bs..attr_start * bs + tree.len()].copy_from_slice(&tree);
-        forks.push((
-            352,
-            fork(
-                (attr_blocks * bs) as u64,
-                0,
-                attr_start as u32,
-                attr_blocks as u32,
-            ),
-        ));
-    }
-    for (at, f) in forks {
-        vh[at..at + 80].copy_from_slice(&f.encode());
-    }
-    image[1024..1536].copy_from_slice(&vh);
-    image[len - 1024..len - 512].copy_from_slice(&vh);
-    image
-}
-
-fn mount(image: Vec<u8>) -> (Arc<MemTarget>, HfsPlusWrite) {
+pub(crate) fn mount(image: Vec<u8>) -> (Arc<MemTarget>, HfsPlusWrite) {
     let target = Arc::new(MemTarget::new(image));
     let fs = mount_writable(target.clone(), opts()).expect("mount_writable");
     (target, fs)
 }
 
-fn refusal(image: Vec<u8>) -> String {
+pub(crate) fn refusal(image: Vec<u8>) -> String {
     let target = Arc::new(MemTarget::new(image.clone()));
     let result = mount_writable(target.clone(), opts());
     assert_eq!(target.snapshot(), image, "a refused mount wrote something");
@@ -315,12 +54,12 @@ fn refusal(image: Vec<u8>) -> String {
     }
 }
 
-fn dir(fs: &HfsPlusWrite, parent: NodeId, name: &str) -> NodeId {
+pub(crate) fn dir(fs: &HfsPlusWrite, parent: NodeId, name: &str) -> NodeId {
     fs.create_dir(parent, name, &NewTimes::default())
         .unwrap_or_else(|e| panic!("create_dir {name:?}: {e}"))
 }
 
-fn file(fs: &HfsPlusWrite, parent: NodeId, name: &str, data: &[u8]) -> NodeId {
+pub(crate) fn file(fs: &HfsPlusWrite, parent: NodeId, name: &str, data: &[u8]) -> NodeId {
     fs.create_file(
         parent,
         name,
@@ -332,7 +71,7 @@ fn file(fs: &HfsPlusWrite, parent: NodeId, name: &str, data: &[u8]) -> NodeId {
     .unwrap_or_else(|e| panic!("create_file {name:?}: {e}"))
 }
 
-fn bytes_of(len: usize, seed: u8) -> Vec<u8> {
+pub(crate) fn bytes_of(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| {
             (i as u8)
@@ -344,7 +83,10 @@ fn bytes_of(len: usize, seed: u8) -> Vec<u8> {
 }
 
 /// `(node, kind, size)` of every entry of `dir`, by name.
-fn list(fs: &dyn FileSystem, dir: NodeId) -> BTreeMap<String, (NodeId, NodeKind, Option<u64>)> {
+pub(crate) fn list(
+    fs: &dyn FileSystem,
+    dir: NodeId,
+) -> BTreeMap<String, (NodeId, NodeKind, Option<u64>)> {
     let mut stream = fs.read_dir(dir).expect("read_dir");
     let mut batch = DirBatch::new();
     let mut out = BTreeMap::new();
@@ -363,19 +105,19 @@ fn list(fs: &dyn FileSystem, dir: NodeId) -> BTreeMap<String, (NodeId, NodeKind,
     }
 }
 
-fn read_all(fs: &dyn FileSystem, node: NodeId) -> Vec<u8> {
+pub(crate) fn read_all(fs: &dyn FileSystem, node: NodeId) -> Vec<u8> {
     let src = fs.open(node, Stream::Data).expect("open");
     let mut out = vec![0u8; src.len() as usize];
     src.read_at(0, &mut out).expect("read");
     out
 }
 
-fn assert_clean(image: &[u8]) {
+pub(crate) fn assert_clean(image: &[u8]) {
     let report = check(Arc::new(MemSource::new(image.to_vec())));
     assert!(report.is_clean(), "check found problems:\n{report}");
 }
 
-fn header_of(image: &[u8]) -> VolumeHeader {
+pub(crate) fn header_of(image: &[u8]) -> VolumeHeader {
     VolumeHeader::parse(&image[1024..1536]).expect("volume header")
 }
 
@@ -384,7 +126,7 @@ fn diff(a: &[u8], b: &[u8]) -> Vec<usize> {
     (0..a.len()).filter(|&i| a[i] != b[i]).collect()
 }
 
-fn proceed() -> impl FnMut(u64) -> ControlFlow<()> {
+pub(crate) fn proceed() -> impl FnMut(u64) -> ControlFlow<()> {
     |_| ControlFlow::Continue(())
 }
 
@@ -426,7 +168,8 @@ fn each_refusal_says_why_and_writes_nothing() {
     };
     assert!(refusal(set_attr(1 << 7, true)).contains("hardware"));
     assert!(refusal(set_attr(1 << 15, true)).contains("software"));
-    assert!(refusal(set_attr(1 << 13, true)).contains("journaled volume"));
+    // The journaled bit with no journal info block (the journal refusals have their own tests).
+    assert!(refusal(set_attr(1 << 13, true)).contains("journal info block"));
     assert!(refusal(set_attr(1 << 8, false)).contains("cleanly"));
     assert!(refusal(set_attr(1 << 11, true)).contains("inconsistent"));
     assert!(refusal(set_attr(1 << 12, true)).contains("reuses"));
@@ -832,7 +575,7 @@ fn the_same_with_small_allocation_blocks() {
 // ---------------------------------------------------------------------
 
 /// Which blocks the bitmap marks used.
-fn bitmap_of(image: &[u8]) -> Vec<bool> {
+pub(crate) fn bitmap_of(image: &[u8]) -> Vec<bool> {
     let h = header_of(image);
     let bs = h.block_size as usize;
     let start = h.allocation_file.extents[0].start_block as usize * bs;
@@ -843,7 +586,7 @@ fn bitmap_of(image: &[u8]) -> Vec<bool> {
 
 /// Fragments the free space: `holes` one-block holes, then every other free
 /// block taken by a filler file. Returns the number of holes.
-fn fragment(fs: &HfsPlusWrite, target: &MemTarget, holes: u32) {
+pub(crate) fn fragment(fs: &HfsPlusWrite, target: &MemTarget, holes: u32) {
     let image = target.snapshot();
     let used = bitmap_of(&image);
     // The first run of free blocks long enough for the pins.
@@ -2124,7 +1867,7 @@ fn the_checker_finds_what_is_wrong() {
 // ---------------------------------------------------------------------
 
 /// Runs `wsl -d kali-linux -- bash -c script`; the output, or a panic.
-fn wsl(script: &str) -> String {
+pub(crate) fn wsl(script: &str) -> String {
     let out = std::process::Command::new("wsl")
         .args(["-d", "kali-linux", "--", "bash", "-c", script])
         .output()
@@ -2173,7 +1916,7 @@ fn unicode_names() -> Vec<String> {
 }
 
 #[allow(clippy::print_stdout)]
-fn harness(variant: &str, mkfs_flags: &str, fragmented: bool) {
+pub(crate) fn harness(variant: &str, mkfs_flags: &str, fragmented: bool) {
     use atlas_fs_core::io::file::FileTarget;
 
     let scratch = std::env::var("ATLAS_HFSPLUS_SCRATCH")
@@ -2202,6 +1945,7 @@ fn harness(variant: &str, mkfs_flags: &str, fragmented: bool) {
         base.contains("appears to be OK"),
         "the base image is not clean:\n{base}"
     );
+    crate::journal_write_tests::init_journal(&image);
 
     let catalog_len = |image: &std::path::Path| {
         let source = atlas_fs_core::io::file::FileSource::open(image).unwrap();
@@ -2550,7 +2294,11 @@ fn the_checker_finds_an_attribute_of_nothing() {
 /// A fresh image from `mkfs.hfsplus` (made in WSL's own /tmp, repaired once
 /// with `fsck.hfsplus -fy` as the HFSX base needs), copied into the scratch
 /// folder. Returns its path here and in WSL.
-fn base_image(variant: &str, mkfs_flags: &str, megabytes: u32) -> (std::path::PathBuf, String) {
+pub(crate) fn base_image(
+    variant: &str,
+    mkfs_flags: &str,
+    megabytes: u32,
+) -> (std::path::PathBuf, String) {
     let scratch = std::env::var("ATLAS_HFSPLUS_SCRATCH")
         .map_or_else(|_| std::env::temp_dir(), std::path::PathBuf::from)
         .join("atlas-hfsplus-c4b");
@@ -2569,12 +2317,13 @@ fn base_image(variant: &str, mkfs_flags: &str, megabytes: u32) -> (std::path::Pa
         base.contains("appears to be OK"),
         "the base image is not clean:\n{base}"
     );
+    crate::journal_write_tests::init_journal(&image);
     (image, wsl_path)
 }
 
 /// `fsck.hfsplus -fn` on a copy of the image; panics unless it is clean.
 #[allow(clippy::print_stdout)]
-fn fsck_clean(variant: &str, wsl_path: &str) {
+pub(crate) fn fsck_clean(variant: &str, wsl_path: &str) {
     let fsck = wsl(&format!(
         "cp '{wsl_path}' /tmp/atlas-c4b-out-{variant}.img && fsck.hfsplus -fn /tmp/atlas-c4b-out-{variant}.img; echo exit=$?"
     ));

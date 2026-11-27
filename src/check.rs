@@ -445,15 +445,12 @@ fn check_journal(
         return;
     }
     let bs = u64::from(vh.block_size);
-    forks.claim(
-        "journal info block",
-        0,
-        &[Run {
-            start: vh.journal_info_block,
-            count: 1,
-        }],
-        report,
-    );
+    let info_run = Run {
+        start: vh.journal_info_block,
+        count: 1,
+    };
+    forks.journal_info_runs = vec![info_run];
+    forks.claim("journal info block", 0, &[info_run], report);
     let mut info = [0u8; 52];
     let at = u64::from(vh.journal_info_block).saturating_mul(bs);
     if volume.read_at(at, &mut info).is_err() {
@@ -469,7 +466,9 @@ fn check_journal(
             u32::try_from(first),
             u32::try_from(last.saturating_sub(first)),
         ) {
-            forks.claim("journal", 0, &[Run { start, count }], report);
+            let run = Run { start, count };
+            forks.journal_runs = vec![run];
+            forks.claim("journal", 0, &[run], report);
         }
     }
 }
@@ -486,6 +485,12 @@ struct Forks {
     /// overflow record the forks need, with the record's runs.
     overflow: HashMap<(u32, u8, u32), Vec<(u32, u32)>>,
     conflicts: u32,
+    /// The blocks of the journal info block and of the journal, as the
+    /// volume header says. The hidden root files `.journal_info_block` and
+    /// `.journal` of a journaled volume own the same blocks: that is no
+    /// conflict.
+    journal_info_runs: Vec<Run>,
+    journal_runs: Vec<Run>,
 }
 
 impl Forks {
@@ -497,7 +502,24 @@ impl Forks {
             used: 0,
             overflow: HashMap::new(),
             conflicts: 0,
+            journal_info_runs: Vec::new(),
+            journal_runs: Vec::new(),
         }
+    }
+
+    /// Whether the data fork `runs` of the file `name` in `parent` is the
+    /// journal info block or the journal, which `check_journal` has claimed.
+    fn is_journal_file(&self, parent: u32, name: &[u16], runs: &[Run]) -> bool {
+        if parent != ROOT_FOLDER_ID {
+            return false;
+        }
+        let name = show(name);
+        let want = match name.as_str() {
+            ".journal_info_block" => &self.journal_info_runs,
+            ".journal" => &self.journal_runs,
+            _ => return false,
+        };
+        !want.is_empty() && want.as_slice() == runs
     }
 
     /// Claims `runs` for `who` (`id` names the owner in a conflict message).
@@ -933,6 +955,9 @@ fn walk_catalog(
                 ));
             }
             match fork_map(geometry, id, fork_type, fork, Some(extents)) {
+                Ok(map)
+                    if fork_type == ForkType::Data
+                        && forks.is_journal_file(f.parent, &f.name, &runs_of(&map)) => {}
                 Ok(map) => forks.add_map(&format!("{who} {name}"), id, fork_type, &map, report),
                 Err(e) => report.add(format!("{who}: the {name} cannot be mapped: {e}")),
             }

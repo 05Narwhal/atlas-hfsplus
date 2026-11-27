@@ -106,8 +106,15 @@ pub mod fork_write;
 #[cfg(test)]
 mod fuzz_seeds;
 pub mod journal;
+mod journal_write;
+#[cfg(test)]
+mod journal_write_tests;
 pub mod links;
 mod scan;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+#[allow(dead_code, missing_docs)]
+pub mod test_blank;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 #[allow(dead_code, missing_docs)]
