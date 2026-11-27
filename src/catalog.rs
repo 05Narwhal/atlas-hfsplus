@@ -456,6 +456,34 @@ fn parse_data(d: &[u8]) -> Result<Data<'_>, CorruptKind> {
     }
 }
 
+/// A catalog leaf record's data, owned: what the writer and the checker read.
+// Short-lived, one per record read; boxing the folder or file record would
+// only add an allocation.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Parsed {
+    /// A folder or file record.
+    Record(CatalogRecord),
+    /// A folder or file thread record.
+    Thread(Thread),
+}
+
+/// Parses the data of one catalog leaf record, with the reader's checks.
+pub(crate) fn parse_raw(d: &[u8]) -> Result<Parsed, CorruptKind> {
+    Ok(match parse_data(d)? {
+        Data::Record(record) => Parsed::Record(record),
+        Data::Thread {
+            kind,
+            parent_id,
+            name_be,
+        } => Parsed::Thread(Thread {
+            kind,
+            parent_id,
+            name: units_of(name_be),
+        }),
+    })
+}
+
 /// Code units of a stored big-endian name; a trailing odd byte is dropped.
 fn units_of(name_be: &[u8]) -> Vec<u16> {
     let (pairs, _odd) = name_be.as_chunks::<2>();

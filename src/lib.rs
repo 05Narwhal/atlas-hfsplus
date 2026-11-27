@@ -99,8 +99,10 @@ pub mod btree_write;
 #[doc(hidden)]
 pub mod bytes;
 pub mod catalog;
+pub mod check;
 pub mod compression;
 pub mod extents;
+pub mod fork_write;
 #[cfg(test)]
 mod fuzz_seeds;
 pub mod journal;
@@ -112,6 +114,9 @@ mod scan;
 pub mod test_volume;
 pub mod unicode;
 pub mod volume_header;
+pub mod write;
+#[cfg(test)]
+mod write_tests;
 
 /// CNID of the extents overflow file.
 const EXTENTS_FILE_ID: u32 = 3;

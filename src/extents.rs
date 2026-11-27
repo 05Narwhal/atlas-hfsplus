@@ -81,6 +81,52 @@ impl ForkData {
     }
 }
 
+impl ExtentDescriptor {
+    /// The 8 bytes of the descriptor as stored.
+    pub fn encode(&self) -> [u8; EXTENT_LEN] {
+        let mut out = [0u8; EXTENT_LEN];
+        let (start, count) = out.split_at_mut(4);
+        start.copy_from_slice(&self.start_block.to_be_bytes());
+        count.copy_from_slice(&self.block_count.to_be_bytes());
+        out
+    }
+}
+
+/// The 64 bytes of an extent record as stored.
+pub fn encode_extent_record(record: &ExtentRecord) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let mut at = 0usize;
+    for extent in record {
+        let bytes = extent.encode();
+        if let Some(slot) = out.get_mut(at..at.saturating_add(EXTENT_LEN)) {
+            slot.copy_from_slice(&bytes);
+        }
+        at = at.saturating_add(EXTENT_LEN);
+    }
+    out
+}
+
+impl ForkData {
+    /// The [`FORK_DATA_LEN`] bytes of the descriptor as stored.
+    pub fn encode(&self) -> [u8; FORK_DATA_LEN] {
+        let mut out = [0u8; FORK_DATA_LEN];
+        let mut at = 0usize;
+        let mut put = |bytes: &[u8]| {
+            if let Some(slot) = out.get_mut(at..at.saturating_add(bytes.len())) {
+                slot.copy_from_slice(bytes);
+            }
+            at = at.saturating_add(bytes.len());
+        };
+        put(&self.logical_size.to_be_bytes());
+        put(&self.clump_size.to_be_bytes());
+        put(&self.total_blocks.to_be_bytes());
+        for extent in &self.extents {
+            put(&extent.encode());
+        }
+        out
+    }
+}
+
 /// Which fork of a file. The values are the `forkType` byte of an extents
 /// overflow key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -509,6 +509,24 @@ impl Allocator {
         }
     }
 
+    /// Takes exactly the blocks `[start, start + count)`, which must be free
+    /// and not reserved. Tests use it to fragment the free space.
+    #[cfg(test)]
+    pub(crate) fn allocate_at(&mut self, start: u32, count: u32) -> Result<()> {
+        let end = start
+            .checked_add(count)
+            .filter(|&end| end <= self.total_blocks)
+            .ok_or_else(|| out_of_bounds(start, count, self.total_blocks))?;
+        if self.reserved.iter().any(|&(rs, re)| start < re && rs < end) {
+            return Err(corrupt(start, "taking a reserved block"));
+        }
+        if self.find_bit(start, end, true)? < end {
+            return Err(corrupt(start, "taking a block that is in use"));
+        }
+        self.take(&[Run { start, count }], count);
+        Ok(())
+    }
+
     /// Marks `runs` used, records them and updates the count and the hint.
     /// The runs were found free by the caller's own scan, so the pieces are
     /// loaded.

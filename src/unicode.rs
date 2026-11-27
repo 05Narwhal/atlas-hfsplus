@@ -75,6 +75,17 @@ impl NameCompare {
     }
 }
 
+impl NameCompare {
+    /// Orders two stored names (big-endian UTF-16 bytes, read in place from
+    /// two catalog keys). No allocation. A trailing odd byte is ignored.
+    pub fn compare_stored_pair(self, a_be: &[u8], b_be: &[u8]) -> Ordering {
+        match self {
+            Self::CaseFolding => fast_unicode_compare(be_units(a_be), be_units(b_be)),
+            Self::Binary => be_units(a_be).cmp(be_units(b_be)),
+        }
+    }
+}
+
 /// Appends `name` to `out` in the decomposed UTF-16 form HFS+ stores. Does
 /// not clear `out`.
 ///
