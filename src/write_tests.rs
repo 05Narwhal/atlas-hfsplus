@@ -2616,3 +2616,293 @@ fn hostile_forks_and_attributes_make_remove_and_overwrite_fail_cleanly() {
     fs.close().unwrap();
     let _ = target;
 }
+
+// ---------------------------------------------------------------------
+// Y2 H2: BSD flags and the volume's own files.
+// ---------------------------------------------------------------------
+
+/// Sets the BSD flags of the file or folder `name` in `parent` of the image.
+fn set_flags(image: &mut Vec<u8>, parent: u32, name: &str, admin: u8, owner: u8) {
+    edit_catalog(image, |w| {
+        let mut units = Vec::new();
+        decompose(name, &mut units);
+        let key = catalog_key(parent, &units);
+        let data = w.get(&key).unwrap().expect("the record");
+        let encoded = match parse_raw(&data).unwrap() {
+            Parsed::Record(CatalogRecord::File(mut f)) => {
+                f.bsd.admin_flags = admin;
+                f.bsd.owner_flags = owner;
+                encode_file(&f)
+            }
+            Parsed::Record(CatalogRecord::Folder(mut f)) => {
+                f.bsd.admin_flags = admin;
+                f.bsd.owner_flags = owner;
+                encode_folder(&f)
+            }
+            Parsed::Thread(_) => panic!("a thread"),
+        };
+        w.replace(&key, &key, &encoded, &mut no_growth).unwrap();
+    });
+}
+
+/// Gives the item `name` of the root another name in the catalog (its key
+/// and its thread), as a volume that macOS made would have it.
+fn rename_in_image(image: &mut Vec<u8>, name: &str, new_name: &str) {
+    edit_catalog(image, |w| {
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        decompose(name, &mut old);
+        decompose(new_name, &mut new);
+        let (old_key, new_key) = (catalog_key(2, &old), catalog_key(2, &new));
+        let data = w.get(&old_key).unwrap().expect("the record");
+        let (id, kind) = match parse_raw(&data).unwrap() {
+            Parsed::Record(CatalogRecord::File(f)) => (f.file_id, crate::catalog::ThreadKind::File),
+            Parsed::Record(CatalogRecord::Folder(f)) => {
+                (f.folder_id, crate::catalog::ThreadKind::Folder)
+            }
+            Parsed::Thread(_) => panic!("a thread"),
+        };
+        w.delete(&old_key).unwrap();
+        w.insert(&new_key, &data, &mut no_growth).unwrap();
+        let thread_key = catalog_key(id, &[]);
+        w.replace(
+            &thread_key,
+            &thread_key,
+            &crate::write::encode_thread(kind, 2, &new),
+            &mut no_growth,
+        )
+        .unwrap();
+    });
+}
+
+/// Runs `edit` on a writer over the catalog of `image` and writes the dirty
+/// nodes back.
+fn edit_catalog(image: &mut Vec<u8>, edit: impl FnOnce(&mut TreeWriter<crate::write::Cmp>)) {
+    let ro = crate::mount(Arc::new(MemSource::new(image.clone()))).unwrap();
+    let mut w =
+        TreeWriter::open(&ro.catalog.tree, catalog_comparator(ro.catalog.compare())).unwrap();
+    edit(&mut w);
+    let h = header_of(image);
+    let map = fork_map(
+        Geometry {
+            block_size: h.block_size,
+            total_blocks: h.total_blocks,
+        },
+        4,
+        ForkType::Data,
+        &h.catalog_file,
+        None,
+    )
+    .unwrap();
+    let target = MemTarget::new(std::mem::take(image));
+    write_dirty_nodes(&target, &map, &w.dirty_nodes()).unwrap();
+    *image = target.snapshot();
+}
+
+fn why(r: atlas_fs_core::error::Result<impl std::fmt::Debug>) -> String {
+    match r {
+        Err(Error::ReadOnly { reason }) => reason.into_owned(),
+        other => panic!("expected ReadOnly, got {other:?}"),
+    }
+}
+
+#[test]
+fn immutable_and_append_only_items_and_folders_are_refused_with_a_reason() {
+    let (target, fs) = mount(blank(&Blank {
+        hfsx: Some(0xCF),
+        ..Blank::default()
+    }));
+    for name in ["uchg", "schg", "uappnd", "plain"] {
+        file(&fs, ROOT, name, b"x");
+    }
+    let frozen = dir(&fs, ROOT, "frozen");
+    file(&fs, frozen, "kid", b"k");
+    let append = dir(&fs, ROOT, "append");
+    file(&fs, append, "kid", b"k");
+    fs.close().unwrap();
+    let mut image = target.snapshot();
+    set_flags(&mut image, 2, "uchg", 0, 0x02);
+    set_flags(&mut image, 2, "schg", 0x02, 0);
+    set_flags(&mut image, 2, "uappnd", 0, 0x04);
+    set_flags(&mut image, 2, "frozen", 0, 0x02);
+    set_flags(&mut image, 2, "append", 0x04, 0);
+    assert_clean(&image);
+    let (target, fs) = mount(image);
+    let node = |parent: NodeId, name: &str| fs.lookup(parent, name).unwrap().unwrap();
+    let new = NewTimes::default();
+    let over = |n: NodeId| why(fs.overwrite(n, &mut &b"y"[..], 1, &new, &mut proceed()));
+    let (frozen, append) = (node(ROOT, "frozen"), node(ROOT, "append"));
+    let before = target.snapshot();
+    // The item's own flags: no rename, remove or overwrite.
+    for (name, word) in [
+        ("uchg", "immutable"),
+        ("schg", "immutable"),
+        ("uappnd", "append-only"),
+    ] {
+        let n = node(ROOT, name);
+        assert!(why(fs.rename(n, ROOT, "other")).contains(word), "{name}");
+        assert!(why(fs.remove(n)).contains(word), "{name}");
+        assert!(over(n).contains(word), "{name}");
+        let w = fs.write_support(n);
+        assert!(!w.rename.is_yes() && !w.remove.is_yes() && !w.overwrite.is_yes());
+    }
+    assert!(why(fs.remove(frozen)).contains("immutable"));
+    assert!(why(fs.rename(frozen, ROOT, "thawed")).contains("immutable"));
+    // An immutable folder takes nothing in or out; its files stay writable in place.
+    let kid = node(frozen, "kid");
+    assert!(why(fs.create_dir(frozen, "x", &new)).contains("immutable"));
+    assert!(why(fs.remove(kid)).contains("immutable"));
+    assert!(why(fs.rename(kid, frozen, "kid 2")).contains("immutable"));
+    assert!(why(fs.rename(node(ROOT, "plain"), frozen, "plain")).contains("immutable"));
+    let w = fs.write_support(frozen);
+    assert!(!w.create.is_yes() && !w.remove.is_yes());
+    assert!(!fs.write_support(kid).remove.is_yes());
+    assert!(fs.write_support(kid).overwrite.is_yes());
+    // An append-only folder takes new items but gives none up.
+    let akid = node(append, "kid");
+    assert!(why(fs.remove(akid)).contains("append-only"));
+    assert!(why(fs.rename(akid, ROOT, "out")).contains("append-only"));
+    assert!(fs.write_support(append).create.is_yes());
+    assert!(!fs.write_support(akid).remove.is_yes());
+    // None of the refusals wrote a byte.
+    assert_eq!(target.snapshot(), before);
+    assert!(!fs.is_dirty());
+    // ...and the allowed things still work.
+    file(&fs, append, "new", b"n");
+    fs.rename(node(ROOT, "plain"), append, "plain").unwrap();
+    fs.overwrite(kid, &mut &b"zz"[..], 2, &new, &mut proceed())
+        .unwrap();
+    fs.close().unwrap();
+    assert_clean(&target.snapshot());
+}
+
+#[test]
+fn the_journal_files_of_the_volume_are_never_changed() {
+    let (target, fs) = mount(blank(&Blank::default()));
+    file(&fs, ROOT, "a", b"a");
+    file(&fs, ROOT, "b", b"b");
+    file(&fs, ROOT, "c", b"c");
+    fs.close().unwrap();
+    let mut image = target.snapshot();
+    rename_in_image(&mut image, "a", ".journal");
+    rename_in_image(&mut image, "b", ".journal_info_block");
+    rename_in_image(&mut image, "c", ".journal2");
+    assert_clean(&image);
+    let (target, fs) = mount(image);
+    let before = target.snapshot();
+    let node = |name: &str| fs.lookup(ROOT, name).unwrap().unwrap();
+    let new = NewTimes::default();
+    for name in [".journal", ".journal_info_block"] {
+        let n = node(name);
+        assert!(
+            why(fs.rename(n, ROOT, "other")).contains("own files"),
+            "{name}"
+        );
+        assert!(why(fs.remove(n)).contains("own files"), "{name}");
+        assert!(
+            why(fs.overwrite(n, &mut &b"y"[..], 1, &new, &mut proceed())).contains("own files"),
+            "{name}"
+        );
+        let w = fs.write_support(n);
+        assert!(!w.rename.is_yes() && !w.remove.is_yes() && !w.overwrite.is_yes());
+    }
+    // A name that only looks like one of them is an ordinary file.
+    assert!(fs.write_support(node(".journal2")).remove.is_yes());
+    assert_eq!(target.snapshot(), before);
+    assert!(!fs.is_dirty());
+}
+
+#[test]
+fn catalog_ids_stop_at_the_margin_and_never_wrap() {
+    // The last id a mount still accepts: one create works, the next is
+    // refused (so "IDs reused" bit 12 is never needed: we refuse instead).
+    let mut image = blank(&Blank::default());
+    let end = image.len();
+    for at in [1024, end - 1024] {
+        put32(&mut image, at + 64, u32::MAX - (1 << 20));
+    }
+    let (target, fs) = mount(image);
+    file(&fs, ROOT, "last", b"x");
+    let before = target.snapshot();
+    let err = fs
+        .create_file(
+            ROOT,
+            "one more",
+            &mut &b"x"[..],
+            1,
+            &NewTimes::default(),
+            &mut proceed(),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("catalog node id"), "{err}");
+    assert_eq!(target.snapshot(), before);
+    fs.close().unwrap();
+    let h = header_of(&target.snapshot());
+    assert_eq!(h.attributes & (1 << 12), 0, "bit 12 must stay clear");
+    assert_eq!(h.next_catalog_id, u32::MAX - (1 << 20) + 1);
+}
+
+/// Writes images a writable mount has worked on, for `fsck.hfsplus` (hfsprogs,
+/// in WSL) to check: `DISK_ATLAS_FSCK_DIR=<dir> cargo test -p atlas-hfsplus
+/// --lib write_fsck_images -- --ignored`.
+#[test]
+#[ignore = "writes images for an external checker; set DISK_ATLAS_FSCK_DIR"]
+fn write_fsck_images() {
+    let Some(var) = std::env::var_os("DISK_ATLAS_FSCK_DIR") else {
+        return;
+    };
+    let out = std::path::PathBuf::from(var);
+    std::fs::create_dir_all(&out).unwrap();
+    let cases = [
+        ("plain.img", Blank::default()),
+        (
+            "hfsx.img",
+            Blank {
+                hfsx: Some(0xCF),
+                ..Blank::default()
+            },
+        ),
+        (
+            "journaled.img",
+            Blank {
+                journal: Some(crate::test_blank::BlankJournal::default()),
+                ..Blank::default()
+            },
+        ),
+    ];
+    for (name, spec) in cases {
+        std::fs::write(out.join(format!("untouched-{name}")), blank(&spec)).unwrap();
+        let (target, fs) = mount(blank(&spec));
+        let a = dir_node(&fs, "a");
+        let b = dir_node(&fs, "b");
+        for i in 0..40 {
+            file(
+                &fs,
+                a,
+                &format!("file {i}.bin"),
+                &bytes_of(1000 + i * 700, i as u8),
+            );
+        }
+        let big = file(&fs, b, "big.bin", &bytes_of(300_000, 7));
+        let keep = file(&fs, b, "keep.txt", b"keep");
+        let gone = file(&fs, b, "gone.txt", &bytes_of(9000, 3));
+        let sub = dir(&fs, a, "sub");
+        fs.rename(keep, sub, "kept.txt").unwrap();
+        fs.remove(gone).unwrap();
+        fs.overwrite(
+            big,
+            &mut &b"short"[..],
+            5,
+            &NewTimes::default(),
+            &mut proceed(),
+        )
+        .unwrap();
+        fs.close().unwrap();
+        let image = target.snapshot();
+        assert_clean(&image);
+        std::fs::write(out.join(name), image).unwrap();
+    }
+}
+
+fn dir_node(fs: &HfsPlusWrite, name: &str) -> NodeId {
+    dir(fs, ROOT, name)
+}

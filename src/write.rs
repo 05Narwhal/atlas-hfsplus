@@ -219,6 +219,71 @@ const ROOT_REASON: &str = "the root folder of a volume cannot be renamed, moved 
 const MAX_ANCESTORS: u32 = 65_536;
 /// BSD `UF_COMPRESSED` in the owner flags.
 const UF_COMPRESSED: u8 = 0x20;
+/// BSD `UF_IMMUTABLE` and `SF_IMMUTABLE` (`uchg` and `schg`): the same bit in
+/// the owner flags and in the admin flags.
+const FLAG_IMMUTABLE_BSD: u8 = 0x02;
+/// BSD `UF_APPEND` and `SF_APPEND` (`uappnd` and `sappnd`).
+const FLAG_APPEND_BSD: u8 = 0x04;
+/// Why an immutable item cannot be changed.
+const IMMUTABLE_REASON: &str = "the item is marked immutable (uchg or schg): clear the flag first";
+/// Why an append-only item cannot be renamed or removed.
+const APPEND_REASON: &str =
+    "the item is marked append-only (uappnd or sappnd): clear the flag first";
+/// Why nothing is added to an immutable folder.
+const IMMUTABLE_FOLDER_REASON: &str =
+    "the folder is marked immutable (uchg or schg): nothing is added to or taken out of it";
+/// Why nothing is taken out of an append-only folder.
+const APPEND_FOLDER_REASON: &str =
+    "the folder is marked append-only (uappnd or sappnd): nothing is taken out of it";
+/// Why the volume's own files cannot be changed.
+const SYSTEM_REASON: &str = "this is one of the volume's own files (the journal)";
+/// The names in the root folder that belong to the volume.
+const SYSTEM_NAMES: [&str; 3] = [
+    ".HFS+ Private Directory Data\r",
+    ".journal",
+    ".journal_info_block",
+];
+
+/// The reason an item with these BSD flags cannot be renamed, removed or
+/// have its data replaced, if any.
+fn item_flags_reason(bsd: &BsdInfo) -> Option<&'static str> {
+    let both = bsd.admin_flags | bsd.owner_flags;
+    if both & FLAG_IMMUTABLE_BSD != 0 {
+        Some(IMMUTABLE_REASON)
+    } else if both & FLAG_APPEND_BSD != 0 {
+        Some(APPEND_REASON)
+    } else {
+        None
+    }
+}
+
+/// The reason nothing is added to a folder with these BSD flags, if any.
+fn folder_adds_reason(bsd: &BsdInfo) -> Option<&'static str> {
+    ((bsd.admin_flags | bsd.owner_flags) & FLAG_IMMUTABLE_BSD != 0)
+        .then_some(IMMUTABLE_FOLDER_REASON)
+}
+
+/// The reason nothing is taken out of a folder with these BSD flags, if any.
+fn folder_removes_reason(bsd: &BsdInfo) -> Option<&'static str> {
+    let both = bsd.admin_flags | bsd.owner_flags;
+    if both & FLAG_IMMUTABLE_BSD != 0 {
+        Some(IMMUTABLE_FOLDER_REASON)
+    } else if both & FLAG_APPEND_BSD != 0 {
+        Some(APPEND_FOLDER_REASON)
+    } else {
+        None
+    }
+}
+
+/// True when `units` (a stored name in the root folder) is one of the
+/// volume's own names, compared as the volume compares names.
+fn is_system_name(units: &[u16]) -> bool {
+    SYSTEM_NAMES.iter().any(|system| {
+        let mut s = Vec::new();
+        decompose(system, &mut s);
+        NameCompare::CaseFolding.compare(units, &s) == Ordering::Equal
+    })
+}
 
 fn refuse(reason: impl Into<Cow<'static, str>>) -> Error {
     Error::ReadOnly {
@@ -1157,20 +1222,10 @@ impl Volume {
                 "the name would not show back the same on this volume",
             ));
         }
-        if parent == ROOT_FOLDER_ID {
-            for system in [
-                ".HFS+ Private Directory Data\r",
-                ".journal",
-                ".journal_info_block",
-            ] {
-                let mut s = Vec::new();
-                decompose(system, &mut s);
-                if NameCompare::CaseFolding.compare(&units, &s) == Ordering::Equal {
-                    return Err(invalid_name(
-                        "this name is reserved for the volume's own use",
-                    ));
-                }
-            }
+        if parent == ROOT_FOLDER_ID && is_system_name(&units) {
+            return Err(invalid_name(
+                "this name is reserved for the volume's own use",
+            ));
         }
         Ok(units)
     }
@@ -1179,6 +1234,9 @@ impl Volume {
     fn checked_name(&mut self, folder: &Folder, name: &str) -> Result<Vec<u16>> {
         if self.in_private(folder)? {
             return Err(refuse(PRIVATE_REASON));
+        }
+        if let Some(reason) = folder_adds_reason(&folder.rec.bsd) {
+            return Err(refuse(reason));
         }
         let units = self.encode_name(folder.id, name)?;
         if self.catalog.get(&catalog_key(folder.id, &units))?.is_some() {
@@ -1450,10 +1508,19 @@ impl Volume {
                 if self.in_private_tree(f.id)? {
                     return Err(refuse(PRIVATE_REASON));
                 }
+                if f.key_parent == ROOT_FOLDER_ID && is_system_name(&f.key_units) {
+                    return Err(refuse(SYSTEM_REASON));
+                }
+                if let Some(reason) = item_flags_reason(&f.rec.bsd) {
+                    return Err(refuse(reason));
+                }
             }
             Item::File(f) => {
                 if self.in_private_tree(f.key_parent)? {
                     return Err(refuse(PRIVATE_REASON));
+                }
+                if f.key_parent == ROOT_FOLDER_ID && is_system_name(&f.key_units) {
+                    return Err(refuse(SYSTEM_REASON));
                 }
                 if link_of(&f.rec).is_some() {
                     return Err(refuse(LINK_REASON));
@@ -1461,9 +1528,23 @@ impl Volume {
                 if f.rec.flags & FLAG_LOCKED != 0 {
                     return Err(refuse(LOCKED_REASON));
                 }
+                if let Some(reason) = item_flags_reason(&f.rec.bsd) {
+                    return Err(refuse(reason));
+                }
             }
         }
         Ok(())
+    }
+
+    /// Refuses taking `item` out of its folder (a remove, or a rename that
+    /// moves or renames it) when that folder is immutable or append-only.
+    fn check_leaving(&mut self, item: &Item) -> Result<()> {
+        let (parent, _) = item.key();
+        let folder = self.folder(NodeId(u64::from(parent)))?;
+        match folder_removes_reason(&folder.rec.bsd) {
+            Some(reason) => Err(refuse(reason)),
+            None => Ok(()),
+        }
     }
 
     /// True when some catalog record has folder `id` as its parent (the
@@ -1548,6 +1629,7 @@ impl Volume {
     fn rename_is_noop(&mut self, node: NodeId, new_parent: NodeId, new_name: &str) -> Result<bool> {
         let item = self.item(node)?;
         self.check_changeable(&item)?;
+        self.check_leaving(&item)?;
         let dest = self.folder(new_parent)?;
         let units = self.encode_name(dest.id, new_name)?;
         let (parent, name) = item.key();
@@ -1557,9 +1639,13 @@ impl Volume {
     fn do_rename(&mut self, node: NodeId, new_parent: NodeId, new_name: &str) -> Result<()> {
         let item = self.item(node)?;
         self.check_changeable(&item)?;
+        self.check_leaving(&item)?;
         let dest = self.folder(new_parent)?;
         if self.in_private(&dest)? {
             return Err(refuse(PRIVATE_REASON));
+        }
+        if let Some(reason) = folder_adds_reason(&dest.rec.bsd) {
+            return Err(refuse(reason));
         }
         let new_units = self.encode_name(dest.id, new_name)?;
         let id = cnid(node)?;
@@ -1651,6 +1737,7 @@ impl Volume {
     fn do_remove(&mut self, node: NodeId) -> Result<()> {
         let item = self.item(node)?;
         self.check_changeable(&item)?;
+        self.check_leaving(&item)?;
         let id = cnid(node)?;
         let (parent_id, key_units) = {
             let (parent, units) = item.key();
@@ -2228,16 +2315,42 @@ impl FileSystemWrite for HfsPlusWrite {
         // it lie in, a private folder?
         let private_from =
             |folder: u32| walk_private(folder, |id| reader.catalog.thread(id)).unwrap_or(true);
+        // The BSD flags of the folder `id`, for what may be added to or taken out of it.
+        let folder_bsd = |id: u32| match reader.catalog.record(id).ok().flatten() {
+            Some(CatalogRecord::Folder(f)) => Some(f.bsd),
+            _ => None,
+        };
         match (meta.kind, record) {
-            (NodeKind::Directory, _) => {
+            (NodeKind::Directory, rec) => {
                 let root = id == ROOT_FOLDER_ID;
                 let private = !root && private_from(id);
+                let thread = reader.catalog.thread(id).ok().flatten();
+                let own = match &rec {
+                    Some(CatalogRecord::Folder(f)) => Some(f.bsd),
+                    _ => None,
+                };
+                let adds = own.as_ref().and_then(folder_adds_reason);
+                let leaves = thread
+                    .as_ref()
+                    .and_then(|t| folder_bsd(t.parent_id))
+                    .as_ref()
+                    .and_then(folder_removes_reason);
+                let system = thread
+                    .as_ref()
+                    .is_some_and(|t| t.parent_id == ROOT_FOLDER_ID && is_system_name(&t.name));
                 let (create, change) = if root {
-                    (Allowed::Yes, no(ROOT_REASON))
+                    (adds.map_or(Allowed::Yes, no), no(ROOT_REASON))
                 } else if private {
                     (no(PRIVATE_REASON), no(PRIVATE_REASON))
+                } else if system {
+                    (no(SYSTEM_REASON), no(SYSTEM_REASON))
+                } else if let Some(reason) = own.as_ref().and_then(item_flags_reason) {
+                    (adds.map_or(Allowed::Yes, no), no(reason))
                 } else {
-                    (Allowed::Yes, Allowed::Yes)
+                    (
+                        adds.map_or(Allowed::Yes, no),
+                        leaves.map_or(Allowed::Yes, no),
+                    )
                 };
                 WriteSupport {
                     create,
@@ -2253,16 +2366,28 @@ impl FileSystemWrite for HfsPlusWrite {
                     .ok()
                     .flatten()
                     .map(|t| t.parent_id);
+                let system = reader
+                    .catalog
+                    .thread(id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|t| t.parent_id == ROOT_FOLDER_ID && is_system_name(&t.name));
+                let leaves = thread_parent
+                    .and_then(folder_bsd)
+                    .as_ref()
+                    .and_then(folder_removes_reason);
                 let reason = if thread_parent.is_none_or(&private_from) {
                     Some(PRIVATE_REASON)
+                } else if system {
+                    Some(SYSTEM_REASON)
                 } else if link_of(&f).is_some() {
                     Some(LINK_REASON)
                 } else if f.flags & FLAG_LOCKED != 0 {
                     Some(LOCKED_REASON)
                 } else {
-                    None
+                    item_flags_reason(&f.bsd)
                 };
-                let change = || reason.map_or(Allowed::Yes, no);
+                let change = || reason.or(leaves).map_or(Allowed::Yes, no);
                 let compressed = is_compressed(&f)
                     || f.bsd.owner_flags & UF_COMPRESSED != 0
                     || reader.attributes.as_ref().is_some_and(|a| {
