@@ -520,6 +520,62 @@ fn a_new_folder_has_a_folder_count_on_hfsx_and_follows_its_parent_on_hfsplus() {
     }
 }
 
+#[test]
+fn a_folder_made_as_an_owner_keeps_that_owner_and_mode() {
+    use atlas_fs_core::fs::Owner;
+    let (target, fs) = mount(blank(&Blank::default()));
+    let make = |parent: NodeId, name: &str, owner: Owner| {
+        fs.create_dir_as(parent, name, &NewTimes::default(), owner)
+            .unwrap()
+    };
+    // The folder type bits are added; any bits the caller sends beyond the permissions (and
+    // sticky, setuid, setgid) are dropped, so a file type cannot be smuggled in.
+    let trashes = make(
+        ROOT,
+        ".Trashes",
+        Owner {
+            user: 0,
+            group: 80,
+            mode: 0o1333,
+        },
+    );
+    let mine = make(
+        trashes,
+        "501",
+        Owner {
+            user: 501,
+            group: 20,
+            mode: 0o170_700,
+        },
+    );
+    assert_clean(&fs_image(&fs));
+    let reader = crate::mount(Arc::new(MemSource::new(target.snapshot()))).unwrap();
+    let owner_of = |node: NodeId| reader.metadata(node).unwrap().owner.unwrap();
+    assert_eq!(
+        owner_of(trashes),
+        Owner {
+            user: 0,
+            group: 80,
+            mode: 0o041_333
+        }
+    );
+    assert_eq!(
+        owner_of(mine),
+        Owner {
+            user: 501,
+            group: 20,
+            mode: 0o040_700
+        }
+    );
+    // The plain call keeps its old owner and mode.
+    let plain = dir(&fs, ROOT, "plain");
+    let reader = crate::mount(Arc::new(MemSource::new(fs_image(&fs)))).unwrap();
+    assert_eq!(
+        reader.metadata(plain).unwrap().owner.unwrap().mode,
+        0o040_755
+    );
+}
+
 fn sequence(block_size: u32) {
     let (target, fs) = mount(blank(&Blank {
         block_size,

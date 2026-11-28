@@ -74,7 +74,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{
     AllocationMap, Allowed, DirStream, Extent, FileSystem, FileSystemWrite, Metadata, NewTimes,
-    NodeId, NodeKind, ScanEntry, ScanSummary, Stream, Timestamp, VolumeIdentity, VolumeInfo,
+    NodeId, NodeKind, Owner, ScanEntry, ScanSummary, Stream, Timestamp, VolumeIdentity, VolumeInfo,
     WriteSupport, XattrInfo,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, WritableSlice};
@@ -133,6 +133,8 @@ pub const FLAG_LOCKED: u16 = 0x0001;
 pub const MODE_FILE: u16 = 0o100_644;
 /// BSD mode of a new folder: rwxr-xr-x.
 pub const MODE_DIR: u16 = 0o040_755;
+/// The folder type bits of a BSD mode.
+const MODE_DIR_TYPE: u16 = 0o040_000;
 /// Owner and group of new items: 99, which macOS maps to the current user.
 const UNKNOWN_ID: u32 = 99;
 
@@ -1343,7 +1345,13 @@ impl Volume {
 
     // ---- operations ----
 
-    fn do_create_dir(&mut self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId> {
+    fn do_create_dir(
+        &mut self,
+        parent: NodeId,
+        name: &str,
+        times: &NewTimes,
+        owner: Option<Owner>,
+    ) -> Result<NodeId> {
         let folder = self.folder(parent)?;
         let units = self.checked_name(&folder, name)?;
         self.ensure_dirty()?;
@@ -1368,7 +1376,15 @@ impl Volume {
                 accessed: now,
                 backed_up: 0,
             },
-            bsd: Self::new_bsd(MODE_DIR),
+            bsd: match owner {
+                Some(owner) => BsdInfo {
+                    owner_id: owner.user,
+                    group_id: owner.group,
+                    file_mode: MODE_DIR_TYPE | (owner.mode & 0o7777),
+                    ..Self::new_bsd(MODE_DIR)
+                },
+                None => Self::new_bsd(MODE_DIR),
+            },
             finder_flags: 0,
             finder_info: [0; 32],
             text_encoding: 0,
@@ -2414,7 +2430,20 @@ impl FileSystemWrite for HfsPlusWrite {
     fn create_dir(&self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId> {
         let mut volume = self.lock();
         volume.transact(&self.reader, &self.source, |v| {
-            v.do_create_dir(parent, name, times)
+            v.do_create_dir(parent, name, times, None)
+        })
+    }
+
+    fn create_dir_as(
+        &self,
+        parent: NodeId,
+        name: &str,
+        times: &NewTimes,
+        owner: Owner,
+    ) -> Result<NodeId> {
+        let mut volume = self.lock();
+        volume.transact(&self.reader, &self.source, |v| {
+            v.do_create_dir(parent, name, times, Some(owner))
         })
     }
 
