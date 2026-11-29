@@ -2468,6 +2468,7 @@ impl FileSystemWrite for HfsPlusWrite {
                     rename: change.clone(),
                     remove: change,
                     overwrite: no("folders have no data to overwrite"),
+                    ..WriteSupport::all()
                 }
             }
             (_, Some(CatalogRecord::File(f))) => {
@@ -2516,6 +2517,7 @@ impl FileSystemWrite for HfsPlusWrite {
                         None if compressed => no(COMPRESSED_REASON),
                         None => Allowed::Yes,
                     },
+                    ..WriteSupport::all()
                 }
             }
             _ => WriteSupport::none("the item is not a file or a folder of this volume"),
