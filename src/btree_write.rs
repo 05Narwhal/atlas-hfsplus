@@ -788,6 +788,14 @@ where
         out
     }
 
+    /// Bytes in the nodes changed since the last `mark_clean`.
+    pub fn dirty_len(&self) -> u64 {
+        let changed = self.cache.values().filter(|slot| slot.dirty).count();
+        u64::try_from(changed)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::from(self.header.node_size))
+    }
+
     /// Says the dirty nodes are written. Older checkpoints stop being valid.
     pub fn mark_clean(&mut self) {
         for slot in self.cache.values_mut() {

@@ -844,7 +844,19 @@ struct Volume {
     /// from here on leaves `failed` set. A commit that fails before that (a
     /// transaction the journal cannot hold) leaves the disk as it was.
     touched: bool,
+    /// Creations of a batch that are in the trees and on the disk's data
+    /// blocks but not committed yet (see [`FileSystemWrite::batch`]).
+    pending: usize,
+    /// The state before the first pending creation: where a pending commit
+    /// that wrote nothing puts the writers back to.
+    pending_snap: Option<Snapshot>,
 }
+
+/// Creations a batch holds before it commits.
+const BATCH_OPS: usize = 256;
+/// A file at least this long first commits what is pending, so the folder
+/// listing does not wait on a long copy.
+const BATCH_BIG_FILE: u64 = 32 * 1024 * 1024;
 
 impl Volume {
     fn snapshot(&self) -> Snapshot {
@@ -1068,9 +1080,22 @@ impl Volume {
         self.write_alternate_if_pending()
     }
 
-    /// Runs `f`, then commits; any error puts the writer state back.
+    /// Runs `f`, then commits (everything pending too); any error puts the
+    /// writer state back to before `f`.
     fn transact<T>(
         &mut self,
+        reader: &RwLock<HfsPlus>,
+        source: &Arc<dyn BlockSource>,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.transact_with(false, reader, source, f)
+    }
+
+    /// As [`Self::transact`]; with `defer` the commit waits (for the next
+    /// call that does not defer, [`Self::flush_pending`], or the cap).
+    fn transact_with<T>(
+        &mut self,
+        defer: bool,
         reader: &RwLock<HfsPlus>,
         source: &Arc<dyn BlockSource>,
         f: impl FnOnce(&mut Self) -> Result<T>,
@@ -1078,22 +1103,84 @@ impl Volume {
         if self.failed {
             return Err(refuse(FAILED_REASON));
         }
+        // What an operation fails over is its own: earlier creations are
+        // committed (or put back) before it starts.
+        if self.pending > 0 && (!defer || self.pending_full()) {
+            self.flush_pending(reader, source)?;
+        }
         let snap = self.snapshot();
         self.touched = false;
-        let result = f(self).and_then(|value| {
-            self.commit(reader, source)
-                .map(|()| value)
-                .inspect_err(|_| {
-                    // Only a commit that wrote something can disagree with
-                    // the state that is put back.
-                    if self.touched {
-                        self.failed = true;
-                    }
-                })
-        });
-        if result.is_err() {
-            self.restore(snap);
+        let value = match f(self) {
+            Ok(value) => value,
+            Err(error) => {
+                self.restore(snap);
+                return Err(error);
+            }
+        };
+        if defer {
+            if self.pending == 0 {
+                self.pending_snap = Some(snap);
+            }
+            self.pending = self.pending.saturating_add(1);
+            return Ok(value);
         }
+        match self.commit(reader, source) {
+            Ok(()) => Ok(value),
+            Err(error) => {
+                // Only a commit that wrote something can disagree with the
+                // state that is put back.
+                if self.touched {
+                    self.failed = true;
+                }
+                self.restore(snap);
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether the pending creations should be committed before another one:
+    /// the count cap, and on a journaled volume a quarter of the journal.
+    fn pending_full(&self) -> bool {
+        if self.pending >= BATCH_OPS {
+            return true;
+        }
+        let Some(journal) = &self.journal else {
+            return false;
+        };
+        let bytes = self
+            .alloc
+            .dirty_len()
+            .saturating_add(self.extents.dirty_len())
+            .saturating_add(self.catalog.dirty_len())
+            .saturating_add(self.attrs.as_ref().map_or(0, TreeWriter::dirty_len));
+        bytes > journal.room() / 4
+    }
+
+    /// Commits the pending creations. A commit that wrote nothing (a
+    /// transaction the journal cannot hold) puts them back, so the error is
+    /// for all of them; one that wrote something fails the writer.
+    fn flush_pending(
+        &mut self,
+        reader: &RwLock<HfsPlus>,
+        source: &Arc<dyn BlockSource>,
+    ) -> Result<()> {
+        if self.pending == 0 {
+            return Ok(());
+        }
+        if self.failed {
+            return Err(refuse(FAILED_REASON));
+        }
+        self.touched = false;
+        let result = self.commit(reader, source);
+        if result.is_err() {
+            if self.touched {
+                self.failed = true;
+            } else if let Some(snap) = self.pending_snap.take() {
+                self.restore(snap);
+            }
+        }
+        self.pending = 0;
+        self.pending_snap = None;
         result
     }
 
@@ -2177,6 +2264,8 @@ pub fn mount_writable_with(
         failed: false,
         journal,
         touched: false,
+        pending: 0,
+        pending_snap: None,
     };
     Ok(HfsPlusWrite {
         volume: Mutex::new(volume),
@@ -2212,6 +2301,12 @@ impl HfsPlusWrite {
     /// [`close`](FileSystemWrite::close)): its bit 8 is clear on disk.
     pub fn is_dirty(&self) -> bool {
         self.lock().dirty
+    }
+
+    /// Tests: how many creations of a batch wait for their commit.
+    #[cfg(test)]
+    pub(crate) fn pending_ops(&self) -> usize {
+        self.lock().pending
     }
 
     /// Tests: lets the journal's ring hold only `bytes` per transaction.
@@ -2501,7 +2596,109 @@ impl FileSystemWrite for HfsPlusWrite {
         volume.checked_name(&folder, name).map(|_| ())
     }
 
+    fn batch(&self, f: &mut dyn FnMut(&dyn FileSystemWrite) -> Result<()>) -> Result<()> {
+        let batch = Batch { inner: self };
+        let result = f(&batch);
+        // Always: what the closure made before it failed or was cancelled
+        // is finished work and is committed.
+        let flushed = self.flush();
+        match (result, flushed) {
+            (Err(error), _) | (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+
     fn close(&self) -> Result<()> {
-        self.lock().close()
+        let mut volume = self.lock();
+        volume.flush_pending(&self.reader, &self.source)?;
+        volume.close()
+    }
+}
+
+impl HfsPlusWrite {
+    /// Commits what a batch left pending.
+    fn flush(&self) -> Result<()> {
+        self.lock().flush_pending(&self.reader, &self.source)
+    }
+}
+
+/// The writer a [`FileSystemWrite::batch`] closure gets: creations wait for
+/// the batch's commit, every other call first commits what is pending.
+struct Batch<'a> {
+    inner: &'a HfsPlusWrite,
+}
+
+impl FileSystemWrite for Batch<'_> {
+    fn write_support(&self, node: NodeId) -> WriteSupport {
+        // The reader must know the folders the batch made.
+        if let Err(error) = self.inner.flush() {
+            return WriteSupport::none(error.to_string());
+        }
+        self.inner.write_support(node)
+    }
+
+    fn create_dir(&self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId> {
+        let mut volume = self.inner.lock();
+        volume.transact_with(true, &self.inner.reader, &self.inner.source, |v| {
+            v.do_create_dir(parent, name, times, None)
+        })
+    }
+
+    fn create_dir_as(
+        &self,
+        parent: NodeId,
+        name: &str,
+        times: &NewTimes,
+        owner: Owner,
+    ) -> Result<NodeId> {
+        let mut volume = self.inner.lock();
+        volume.transact_with(true, &self.inner.reader, &self.inner.source, |v| {
+            v.do_create_dir(parent, name, times, Some(owner))
+        })
+    }
+
+    fn create_file(
+        &self,
+        parent: NodeId,
+        name: &str,
+        data: &mut dyn Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<NodeId> {
+        let mut volume = self.inner.lock();
+        if len >= BATCH_BIG_FILE {
+            volume.flush_pending(&self.inner.reader, &self.inner.source)?;
+        }
+        volume.transact_with(true, &self.inner.reader, &self.inner.source, |v| {
+            v.do_create_file(parent, name, data, len, times, progress)
+        })
+    }
+
+    fn overwrite(
+        &self,
+        node: NodeId,
+        data: &mut dyn Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        self.inner.overwrite(node, data, len, times, progress)
+    }
+
+    fn rename(&self, node: NodeId, new_parent: NodeId, new_name: &str) -> Result<()> {
+        self.inner.rename(node, new_parent, new_name)
+    }
+
+    fn remove(&self, node: NodeId) -> Result<()> {
+        self.inner.remove(node)
+    }
+
+    fn check_name(&self, parent: NodeId, name: &str) -> Result<()> {
+        self.inner.check_name(parent, name)
+    }
+
+    fn close(&self) -> Result<()> {
+        self.inner.close()
     }
 }

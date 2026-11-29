@@ -340,7 +340,7 @@ impl JournalWriter {
     }
 
     /// Bytes of ring a transaction may fill.
-    fn room(&self) -> u64 {
+    pub(crate) fn room(&self) -> u64 {
         #[cfg(test)]
         if let Some(room) = self.room {
             return room.min(self.lap());

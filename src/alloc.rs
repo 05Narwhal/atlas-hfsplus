@@ -401,6 +401,16 @@ impl Allocator {
         Ok(())
     }
 
+    /// Bytes in the pieces changed since the last `mark_clean`.
+    pub fn dirty_len(&self) -> u64 {
+        self.pieces
+            .values()
+            .filter(|piece| piece.dirty)
+            .fold(0u64, |sum, piece| {
+                sum.saturating_add(u64::try_from(piece.bytes.len()).unwrap_or(u64::MAX))
+            })
+    }
+
     /// The pieces changed since the last `mark_clean`, as `(byte offset in
     /// the bitmap, bytes)`, in ascending offset order. Each piece is at most
     /// 4096 bytes and never reaches past the bits that carry blocks.

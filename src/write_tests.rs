@@ -2962,3 +2962,273 @@ fn write_fsck_images() {
 fn dir_node(fs: &HfsPlusWrite, name: &str) -> NodeId {
     dir(fs, ROOT, name)
 }
+
+// ---------------------------------------------------------------------
+// Batches (Y2 H4): many creations, one commit.
+// ---------------------------------------------------------------------
+
+/// `count` small files in `folder`, through `w`.
+fn make_files(w: &dyn FileSystemWrite, folder: NodeId, prefix: &str, count: usize) {
+    for i in 0..count {
+        let data = bytes_of(100 + i % 50, i as u8);
+        w.create_file(
+            folder,
+            &format!("{prefix} {i:04}"),
+            &mut &data[..],
+            data.len() as u64,
+            &NewTimes::default(),
+            &mut proceed(),
+        )
+        .unwrap_or_else(|e| panic!("create_file {i}: {e}"));
+    }
+}
+
+fn assert_files(image: &[u8], folder: &str, prefix: &str, count: usize) {
+    let ro = crate::mount(Arc::new(MemSource::new(image.to_vec()))).unwrap();
+    let folder = ro.lookup(ROOT, folder).unwrap().unwrap();
+    for i in 0..count {
+        let name = format!("{prefix} {i:04}");
+        let node = ro
+            .lookup(folder, &name)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{name} is missing"));
+        assert_eq!(
+            read_all(&ro, node),
+            bytes_of(100 + i % 50, i as u8),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_batch_of_a_thousand_files_commits_in_a_few_steps_and_checks_clean() {
+    for hfsx in [None, Some(0xCF)] {
+        let (target, fs) = mount(blank(&Blank {
+            hfsx,
+            catalog_nodes: 3,
+            total_blocks: 4000,
+            ..Blank::default()
+        }));
+        let before = header_of(&target.snapshot()).write_count;
+        fs.batch(&mut |w| {
+            let a = w.create_dir(ROOT, "many", &NewTimes::default())?;
+            make_files(w, a, "a", 500);
+            let b = w.create_dir(a, "sub", &NewTimes::default())?;
+            make_files(w, b, "b", 500);
+            Ok(())
+        })
+        .unwrap();
+        let commits = header_of(&target.snapshot()).write_count - before;
+        // 1,002 creations at 256 a commit, not 1,002 commits.
+        assert!((4..=8).contains(&commits), "{commits} commits");
+        fs.close().unwrap();
+        let image = target.snapshot();
+        assert_clean(&image);
+        assert_files(&image, "many", "a", 500);
+        let ro = crate::mount(Arc::new(MemSource::new(image.clone()))).unwrap();
+        let many = ro.lookup(ROOT, "many").unwrap().unwrap();
+        let sub = ro.lookup(many, "sub").unwrap().unwrap();
+        assert_eq!(list(&ro, sub).len(), 500);
+    }
+}
+
+#[test]
+fn a_batch_on_a_journaled_volume_splits_by_the_journal_room() {
+    let (target, fs) = mount(blank(&Blank {
+        journal: Some(crate::test_blank::BlankJournal::default()),
+        catalog_nodes: 3,
+        total_blocks: 4000,
+        ..Blank::default()
+    }));
+    // A ring a transaction of 1,000 files could never fit in.
+    fs.limit_journal_room(Some(96 * 1024));
+    fs.batch(&mut |w| {
+        let a = w.create_dir(ROOT, "many", &NewTimes::default())?;
+        make_files(w, a, "a", 1000);
+        Ok(())
+    })
+    .unwrap();
+    fs.close().unwrap();
+    let image = target.snapshot();
+    assert_files(&image, "many", "a", 1000);
+}
+
+#[test]
+fn a_cancel_inside_a_batch_keeps_the_finished_files_and_nothing_of_the_cancelled_one() {
+    let (target, fs) = mount(blank(&Blank {
+        total_blocks: 2000,
+        ..Blank::default()
+    }));
+    let result = fs.batch(&mut |w| {
+        let a = w.create_dir(ROOT, "many", &NewTimes::default())?;
+        make_files(w, a, "a", 5);
+        let data = bytes_of(50_000, 7);
+        w.create_file(
+            a,
+            "cancelled",
+            &mut &data[..],
+            data.len() as u64,
+            &NewTimes::default(),
+            &mut |_| ControlFlow::Break(()),
+        )
+        .map(|_| ())
+    });
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    fs.close().unwrap();
+    let image = target.snapshot();
+    assert_clean(&image);
+    assert_files(&image, "many", "a", 5);
+    let ro = crate::mount(Arc::new(MemSource::new(image))).unwrap();
+    let many = ro.lookup(ROOT, "many").unwrap().unwrap();
+    assert!(ro.lookup(many, "cancelled").unwrap().is_none());
+}
+
+#[test]
+fn a_refused_name_between_two_good_files_loses_neither() {
+    let (target, fs) = mount(blank(&Blank::default()));
+    fs.batch(&mut |w| {
+        let a = w.create_dir(ROOT, "d", &NewTimes::default())?;
+        make_files(w, a, "x", 1);
+        assert!(w.create_dir(a, "bad:name", &NewTimes::default()).is_err());
+        assert!(w.create_dir(a, "x 0000", &NewTimes::default()).is_err());
+        make_files(w, a, "y", 1);
+        Ok(())
+    })
+    .unwrap();
+    fs.close().unwrap();
+    let image = target.snapshot();
+    assert_clean(&image);
+    assert_files(&image, "d", "x", 1);
+    assert_files(&image, "d", "y", 1);
+}
+
+#[test]
+fn any_other_call_inside_a_batch_commits_what_is_pending_first() {
+    let (target, fs) = mount(blank(&Blank::default()));
+    fs.batch(&mut |w| {
+        let a = w.create_dir(ROOT, "d", &NewTimes::default())?;
+        make_files(w, a, "x", 3);
+        // The reader and write_support know the new folder and files.
+        assert!(w.write_support(a).create.is_yes());
+        assert_eq!(list(&fs, a).len(), 3);
+        make_files(w, a, "y", 2);
+        let x = list(&fs, a)["x 0000"].0;
+        w.rename(x, a, "renamed")?;
+        assert_eq!(list(&fs, a).len(), 5);
+        Ok(())
+    })
+    .unwrap();
+    fs.close().unwrap();
+    assert_clean(&target.snapshot());
+}
+
+#[test]
+fn a_batch_whose_commit_fails_says_so_and_refuses_what_follows() {
+    let target = Arc::new(FailHeader {
+        inner: MemTarget::new(blank(&Blank::default())),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let fs = mount_writable(target.clone(), opts()).expect("mount_writable");
+    let result = fs.batch(&mut |w| {
+        let a = w.create_dir(ROOT, "d", &NewTimes::default())?;
+        make_files(w, a, "x", 3);
+        target
+            .armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    assert!(result.is_err(), "the commit at the end failed");
+    target
+        .armed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        fs.create_dir(ROOT, "later", &NewTimes::default()),
+        Err(Error::ReadOnly { .. })
+    ));
+    assert!(!header_of(&target.inner.snapshot()).unmounted_cleanly());
+}
+
+/// Images written through `batch` (plain, HFSX, journaled with a small ring)
+/// for `fsck.hfsplus -fn`: `DISK_ATLAS_FSCK_DIR=<dir> cargo test -p atlas-hfsplus
+/// --lib write_batch_fsck_images -- --ignored`.
+#[test]
+#[ignore = "writes images for an external checker; set DISK_ATLAS_FSCK_DIR"]
+fn write_batch_fsck_images() {
+    let Some(var) = std::env::var_os("DISK_ATLAS_FSCK_DIR") else {
+        return;
+    };
+    let out = std::path::PathBuf::from(var);
+    std::fs::create_dir_all(&out).unwrap();
+    for (name, hfsx) in [("batch-plain.img", None), ("batch-hfsx.img", Some(0xCF))] {
+        let spec = Blank {
+            hfsx,
+            catalog_nodes: 3,
+            total_blocks: 4000,
+            ..Blank::default()
+        };
+        let (target, fs) = mount(blank(&spec));
+        for round in 0..3 {
+            fs.batch(&mut |w| {
+                let a = w.create_dir(ROOT, &format!("many {round}"), &NewTimes::default())?;
+                make_files(w, a, "a", 600);
+                let b = w.create_dir(a, "sub", &NewTimes::default())?;
+                make_files(w, b, "b", 100);
+                Ok(())
+            })
+            .unwrap();
+        }
+        fs.close().unwrap();
+        std::fs::write(out.join(name), target.snapshot()).unwrap();
+    }
+}
+
+#[test]
+fn a_pending_commit_the_journal_cannot_hold_puts_every_pending_creation_back() {
+    let (target, fs) = mount(blank(&Blank {
+        journal: Some(crate::test_blank::BlankJournal::default()),
+        catalog_nodes: 3,
+        total_blocks: 4000,
+        ..Blank::default()
+    }));
+    dir(&fs, ROOT, "kept");
+    let result = fs.batch(&mut |w| {
+        let a = w.create_dir(ROOT, "gone", &NewTimes::default())?;
+        // Enough files to split the catalog and grow its file, none committed yet.
+        let mut made = 0;
+        while fs.pending_ops() < 40 {
+            make_files(w, a, &format!("p{made}"), 1);
+            made += 1;
+        }
+        // The ring now holds less than the pending nodes need.
+        fs.limit_journal_room(Some(4096));
+        let data = bytes_of(100, 1);
+        let refused = w
+            .create_file(
+                a,
+                "one more",
+                &mut &data[..],
+                100,
+                &NewTimes::default(),
+                &mut proceed(),
+            )
+            .unwrap_err();
+        assert!(matches!(refused, Error::NoSpace { .. }), "{refused:?}");
+        assert_eq!(fs.pending_ops(), 0);
+        // The writer is not failed: with room again, the batch goes on.
+        fs.limit_journal_room(None);
+        let b = w.create_dir(ROOT, "after", &NewTimes::default())?;
+        make_files(w, b, "n", 30);
+        Ok(())
+    });
+    result.unwrap();
+    fs.close().unwrap();
+    let image = target.snapshot();
+    assert_clean(&image);
+    assert_files(&image, "after", "n", 30);
+    let ro = crate::mount(Arc::new(MemSource::new(image))).unwrap();
+    assert!(ro.lookup(ROOT, "kept").unwrap().is_some());
+    assert!(
+        ro.lookup(ROOT, "gone").unwrap().is_none(),
+        "the rolled-back folder is not on the disk"
+    );
+}
