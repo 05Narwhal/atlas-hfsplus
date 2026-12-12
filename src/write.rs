@@ -2488,7 +2488,7 @@ impl FileSystemWrite for HfsPlusWrite {
                     .and_then(folder_bsd)
                     .as_ref()
                     .and_then(folder_removes_reason);
-                let reason = if thread_parent.is_none_or(&private_from) {
+                let reason = if thread_parent.is_none_or(private_from) {
                     Some(PRIVATE_REASON)
                 } else if system {
                     Some(SYSTEM_REASON)
