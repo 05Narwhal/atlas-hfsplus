@@ -17,7 +17,7 @@ authors = ["Julian A. Loy"]
 test-util = []
 
 [dependencies]
-atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
+atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core" }
 # LZFSE and LZVN decmpfs chunks (LZVN is decoded as an LZFSE `bvxn` block).
 lzfse_rust = "0.2"
 # zlib decmpfs chunks.
