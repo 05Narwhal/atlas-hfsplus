@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 Julian A. Loy.
 
 //! In-memory HFS+ and HFSX volumes for tests, built byte by byte.
@@ -1023,6 +1023,10 @@ pub fn wrap(volume: &[u8]) -> Vec<u8> {
     out
 }
 
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+// If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+// If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 // Finder flags as TN1150 gives them (`FInfo.fdFlags`, `DInfo.frFlags`),
 // written out here rather than taken from the code under test.
 pub const HAS_BUNDLE: u16 = 0x2000;

@@ -2,7 +2,7 @@
 name = "atlas-hfsplus-fuzz"
 version = "0.0.0"
 edition = "2024"
-license = "GPL-3.0-or-later"
+license = "MPL-2.0"
 publish = false
 
 [package.metadata]
@@ -12,7 +12,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 # test-util: the blank writable volumes the write target starts from.
 atlas-hfsplus = { path = "..", features = ["test-util"] }
-atlas-fs-core = { version = "26.1.0-a", path = "../../atlas-fs-core" }
+atlas-fs-core = { version = "26.1.1-a", path = "../../atlas-fs-core" }
 
 # Keeps the fuzz crate out of the library's own build.
 [workspace]

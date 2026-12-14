@@ -1,5 +1,9 @@
 # Changelog
 
+## 26.1.1-a
+
+- Licence: MPL-2.0 (was GPL-3.0-or-later). The version moves to 26.1.1-a so the new licence is on crates.io; earlier releases keep theirs.
+
 ## 26.0.3-a
 
 Writing: create, rename, move, remove and overwrite on HFS+ and HFSX, journal transactions and writing on journaled volumes, stale-journal reset. Opt in through write::mount_writable.
