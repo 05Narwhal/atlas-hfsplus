@@ -2,7 +2,7 @@
 
 ## 26.1.1-a
 
-- Licence: MPL-2.0 (was GPL-3.0-or-later). The version moves to 26.1.1-a so the new licence is on crates.io; earlier releases keep theirs.
+- Licence: MPL-2.0 (26.1.0-a was published under GPL-3.0-or-later and stays under it, and is yanked). The version moves to 26.1.1-a so the new licence is on crates.io.
 
 ## 26.0.3-a
 
