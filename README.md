@@ -72,8 +72,7 @@ Guides and reference live at [disk-atlas.julianloy.com/docs](https://disk-atlas.
 
 ## Licence
 
-Licensed under either of Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or MIT license
-([LICENSE-MIT](LICENSE-MIT)) at your option.
+GPL-3.0-or-later (see [LICENSE](LICENSE)). Releases before 26.1.0-a were published under MIT OR Apache-2.0 and stay under that licence; the change applies to 26.1.0-a and later.
 
 <!-- atlas-family -->
 ## The atlas family
