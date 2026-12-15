@@ -127,7 +127,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Overwrite | - | generated images (`release:HFS+ (HFSX, journaled)`) |
 | Check | - | generated images (`release:HFS+ (HFSX, journaled)`): fsck.hfsplus -fn; Linux fsck does not replay a journal |
 | Crash safety | - | generated images (`release:HFS+ (HFSX, journaled)`) |
-| Verify after write | - | not supported: built in Y5 A2 |
+| Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |
 | Repair inside a write | - | not supported: contract in Y5 A1, engine work later |
 
 Limits and unsupported features:

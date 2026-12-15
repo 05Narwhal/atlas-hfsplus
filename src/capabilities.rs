@@ -39,7 +39,7 @@ const HFSPLUS_WRITE: &[Cell] = &[
         .proof("release:HFS+ (HFSX, journaled)")
         .note("fsck.hfsplus -fn; Linux fsck does not replay a journal"),
     Cell::new(F::CrashSafety, L::GeneratedImages).proof("release:HFS+ (HFSX, journaled)"),
-    Cell::new(F::VerifyAfterWrite, L::NotSupported).note("built in Y5 A2"),
+    Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows"),
     Cell::new(F::RepairInWrite, L::NotSupported).note("contract in Y5 A1, engine work later"),
 ];
 
