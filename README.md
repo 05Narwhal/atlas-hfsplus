@@ -103,3 +103,36 @@ MPL-2.0 (see [LICENSE](LICENSE)). Releases before 26.1.1-a were published under 
 | [`atlas-bitlocker`](https://github.com/05Narwhal/atlas-bitlocker) | Read BitLocker encrypted volumes: FVE metadata, password and recovery-password unlock, AES-XTS and AES-CBC sector decryption |
 
 Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentation](https://disk-atlas.julianloy.com/docs)
+## Capabilities
+
+<!-- capabilities:hfsplus -->
+**HFS+ and HFSX** (filesystem)
+
+| Feature | Read | Write |
+|---|---|---|
+| Browse | generated images (`release:HFS+ (HFSX, journaled)`) | - |
+| Read data | generated images (`release:HFS+ (HFSX, journaled)`) | - |
+| Journal | generated images (`release:HFS+ (HFSX, journaled)`): dirty journal replayed in memory, never written on a read | generated images (`release:HFS+ (HFSX, journaled)`): 764 cut images on journaled volumes: old or new state |
+| Compression | implemented: decmpfs: zlib, LZVN, LZFSE | - |
+| Extended attributes | implemented | - |
+| Resource forks | implemented | - |
+| Hard links | implemented: to files and folders | - |
+| Symbolic links | implemented | - |
+| Case folding | implemented: HFSX is case-sensitive; HFS+ folds | - |
+| ACLs | partial: the ACL is an extended attribute, readable raw and not interpreted | - |
+| Encryption | n/a: FileVault 2 is Core Storage (atlas-corestorage) | n/a |
+| Create | - | generated images (`release:HFS+ (HFSX, journaled)`) |
+| Rename and move | - | generated images (`release:HFS+ (HFSX, journaled)`) |
+| Remove | - | generated images (`release:HFS+ (HFSX, journaled)`) |
+| Overwrite | - | generated images (`release:HFS+ (HFSX, journaled)`) |
+| Check | - | generated images (`release:HFS+ (HFSX, journaled)`): fsck.hfsplus -fn; Linux fsck does not replay a journal |
+| Crash safety | - | generated images (`release:HFS+ (HFSX, journaled)`) |
+| Verify after write | - | not supported: built in Y5 A2 |
+| Repair inside a write | - | not supported: contract in Y5 A1, engine work later |
+
+Limits and unsupported features:
+
+- A volume inside an HFS wrapper, and a volume that needs First Aid, are read and not written.
+
+Names: up to 255 UTF-16 units, UTF-16, decomposed form on disk; refused: colon is stored as a slash.
+<!-- /capabilities:hfsplus -->

@@ -2988,3 +2988,6 @@ mod tests {
         assert_eq!(handle.join().unwrap(), 19);
     }
 }
+
+mod capabilities;
+pub use capabilities::CAPABILITIES;

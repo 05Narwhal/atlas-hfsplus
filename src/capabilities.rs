@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 Julian A. Loy.
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+// If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//! What this crate can do, as data (Y5 A1). The README table is generated from it;
+//! `tests/capabilities.rs` fails when the two drift apart.
+
+use atlas_fs_core::capability::{
+    Capabilities, Cell, Feature as F, Kind, Level as L, NameRule, NameUnit,
+};
+
+const HFSPLUS_READ: &[Cell] = &[
+    Cell::new(F::Browse, L::GeneratedImages).proof("release:HFS+ (HFSX, journaled)"),
+    Cell::new(F::ReadData, L::GeneratedImages).proof("release:HFS+ (HFSX, journaled)"),
+    Cell::new(F::Journal, L::GeneratedImages)
+        .proof("release:HFS+ (HFSX, journaled)")
+        .note("dirty journal replayed in memory, never written on a read"),
+    Cell::new(F::Compression, L::Implemented).note("decmpfs: zlib, LZVN, LZFSE"),
+    Cell::new(F::Xattrs, L::Implemented),
+    Cell::new(F::ResourceForks, L::Implemented),
+    Cell::new(F::HardLinks, L::Implemented).note("to files and folders"),
+    Cell::new(F::SymLinks, L::Implemented),
+    Cell::new(F::CaseFolding, L::Implemented).note("HFSX is case-sensitive; HFS+ folds"),
+    Cell::new(F::Acls, L::Partial)
+        .note("the ACL is an extended attribute, readable raw and not interpreted"),
+    Cell::new(F::Encryption, L::NotApplicable)
+        .note("FileVault 2 is Core Storage (atlas-corestorage)"),
+];
+
+const HFSPLUS_WRITE: &[Cell] = &[
+    Cell::new(F::Create, L::GeneratedImages).proof("release:HFS+ (HFSX, journaled)"),
+    Cell::new(F::Rename, L::GeneratedImages).proof("release:HFS+ (HFSX, journaled)"),
+    Cell::new(F::Remove, L::GeneratedImages).proof("release:HFS+ (HFSX, journaled)"),
+    Cell::new(F::Overwrite, L::GeneratedImages).proof("release:HFS+ (HFSX, journaled)"),
+    Cell::new(F::Journal, L::GeneratedImages)
+        .proof("release:HFS+ (HFSX, journaled)")
+        .note("764 cut images on journaled volumes: old or new state"),
+    Cell::new(F::Check, L::GeneratedImages)
+        .proof("release:HFS+ (HFSX, journaled)")
+        .note("fsck.hfsplus -fn; Linux fsck does not replay a journal"),
+    Cell::new(F::CrashSafety, L::GeneratedImages).proof("release:HFS+ (HFSX, journaled)"),
+    Cell::new(F::VerifyAfterWrite, L::NotSupported).note("built in Y5 A2"),
+    Cell::new(F::RepairInWrite, L::NotSupported).note("contract in Y5 A1, engine work later"),
+];
+
+/// What this crate reads and writes, per feature, and how each is known.
+pub const CAPABILITIES: &[Capabilities] = &[Capabilities::new(
+    "hfsplus",
+    "HFS+ and HFSX",
+    Kind::Filesystem,
+    HFSPLUS_READ,
+    HFSPLUS_WRITE,
+)
+.crate_name("atlas-hfsplus")
+.limits(&[
+    "A volume inside an HFS wrapper, and a volume that needs First Aid, are read and not written.",
+])
+.name_rule(
+    NameRule::new(255, NameUnit::Utf16, "UTF-16, decomposed form on disk")
+        .forbidden("colon is stored as a slash"),
+)];
