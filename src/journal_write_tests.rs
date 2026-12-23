@@ -1059,6 +1059,38 @@ fn a_journal_never_initialised_gets_its_header_with_the_first_change() {
 }
 
 #[test]
+fn a_cut_while_a_new_journal_is_initialised_leaves_the_state_before_or_after() {
+    let mut base = jvolume(CONFIGS[0], None);
+    let (at, size) = journal_at(&base);
+    base[at..at + size as usize].fill(0);
+    let jib = jib_at(&base);
+    put32(&mut base, jib, 1 | 4);
+    let listing =
+        |image: &[u8]| dump(&crate::mount(Arc::new(MemSource::new(image.to_vec()))).unwrap());
+    let before = listing(&base);
+
+    let target = Arc::new(LogTarget::new(base.clone()));
+    let fs = mount_writable(target.clone(), opts()).unwrap();
+    file(&fs, ROOT, "first", b"journaled from the start");
+    let after = listing(&target.inner.snapshot());
+    fs.close().unwrap();
+
+    let allowed: Allowed<'_> = vec![(0, &before), (1, &after)];
+    let mut image = base;
+    let mut states = Vec::new();
+    for (i, event) in target.take_log().into_iter().enumerate() {
+        if let Event::Write(offset, bytes) = event {
+            put_bytes(&mut image, offset, &bytes);
+            states.push(verify(&image, &allowed, &format!("after event {i}")));
+        }
+    }
+    assert!(
+        states.contains(&0) && states.last() == Some(&1),
+        "{states:?}"
+    );
+}
+
+#[test]
 fn a_stale_journal_is_emptied_before_hfsj_is_written() {
     for config in [CONFIGS[0], CONFIGS[2]] {
         let mut image = jvolume(config, None);
