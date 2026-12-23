@@ -9,35 +9,8 @@
 //! `fsck.hfsplus` judges both kinds in `tools/y5/hfs-native.sh`.
 
 use super::*;
-use crate::catalog::ThreadKind;
-use crate::links::{FILE_PRIVATE_FOLDER, FILE_TARGET_PREFIX};
-use crate::write::encode_thread;
-
-type Comparator =
-    Box<dyn Fn(&[u8], &[u8]) -> atlas_fs_core::error::Result<std::cmp::Ordering> + Send + Sync>;
-
-/// Runs `edit` on the catalog of `image` and writes what it changed.
-fn edit_catalog(image: &mut Vec<u8>, edit: impl FnOnce(&mut TreeWriter<Comparator>)) {
-    let ro = crate::mount(Arc::new(MemSource::new(image.clone()))).unwrap();
-    let mut w =
-        TreeWriter::open(&ro.catalog.tree, catalog_comparator(ro.catalog.compare())).unwrap();
-    edit(&mut w);
-    let h = header_of(image);
-    let geometry = Geometry {
-        block_size: h.block_size,
-        total_blocks: h.total_blocks,
-    };
-    let map = fork_map(geometry, 4, ForkType::Data, &h.catalog_file, None).unwrap();
-    let target = MemTarget::new(std::mem::take(image));
-    write_dirty_nodes(&target, &map, &w.dirty_nodes()).unwrap();
-    *image = target.snapshot();
-}
-
-fn units(name: &str) -> Vec<u16> {
-    let mut out = Vec::new();
-    decompose(name, &mut out);
-    out
-}
+use crate::test_links::{self, Linked, edit_catalog, patch, units};
+use crate::write::catalog_key;
 
 fn field(data: &[u8], at: usize) -> u32 {
     get32(data, at)
@@ -55,84 +28,10 @@ fn record(image: &[u8], parent: u32, name: &[u16]) -> Vec<u8> {
     found
 }
 
-fn patch(image: &mut Vec<u8>, parent: u32, name: &[u16], fields: &[(usize, u32)]) {
-    edit_catalog(image, |w| {
-        let key = catalog_key(parent, name);
-        let mut data = w.get(&key).unwrap().expect("a record");
-        for &(at, value) in fields {
-            put32(&mut data, at, value);
-        }
-        w.replace(&key, &key, &data, &mut no_growth).unwrap();
-    });
-}
-
-struct Linked {
-    image: Vec<u8>,
-    private: u32,
-    d: u32,
-    /// The IDs of the link records `a`, `d/b` and `c`.
-    links: [u32; 3],
-}
-
-/// `a`, `d/b` and `c` as names of `iNode7`, chained in that order when
-/// `chained`.
 fn linked(chained: bool) -> Linked {
-    let (target, fs) = mount(blank(&Blank::default()));
-    let private = dir(&fs, ROOT, "private").0 as u32;
-    let d = dir(&fs, ROOT, "d");
-    let node = file(&fs, NodeId(private.into()), "iNode7", b"shared data");
-    let a = file(&fs, ROOT, "a", b"");
-    let b = file(&fs, d, "b", b"");
-    let c = file(&fs, ROOT, "c", b"");
-    fs.close().unwrap();
-    let mut image = target.snapshot();
-    let d = d.0 as u32;
-    let links = [a.0 as u32, b.0 as u32, c.0 as u32];
-    let _ = node;
-
-    edit_catalog(&mut image, |w| {
-        let old = catalog_key(2, &units("private"));
-        let data = w.get(&old).unwrap().expect("the folder");
-        w.delete(&old).unwrap();
-        w.insert(&catalog_key(2, &FILE_PRIVATE_FOLDER), &data, &mut no_growth)
-            .unwrap();
-        let thread = catalog_key(private, &[]);
-        let new = encode_thread(ThreadKind::Folder, 2, &FILE_PRIVATE_FOLDER);
-        w.replace(&thread, &thread, &new, &mut no_growth).unwrap();
-    });
-    for (parent, name) in [(2, "a"), (d, "b"), (2, "c")] {
-        edit_file(&mut image, parent, name, |f| {
-            f.file_type = crate::links::FILE_LINK_TYPE;
-            f.creator = crate::links::FILE_LINK_CREATOR;
-            f.finder_info[..4].copy_from_slice(&f.file_type.to_be_bytes());
-            f.finder_info[4..8].copy_from_slice(&f.creator.to_be_bytes());
-            f.bsd.special = 7;
-        });
-    }
-    edit_file(&mut image, private, "iNode7", |f| f.bsd.special = 3);
-    if chained {
-        let [a, b, c] = links;
-        let inode = units("iNode7");
-        // Flags 0x22 (thread, link chain) share the first word with the type.
-        const HEAD: u32 = 0x0002_0022;
-        patch(&mut image, private, &inode, &[(0, HEAD), (4, a)]);
-        for (parent, name, previous, next) in [(2, "a", 0, b), (d, "b", a, c), (2, "c", b, 0)] {
-            patch(
-                &mut image,
-                parent,
-                &units(name),
-                &[(0, HEAD), (32, previous), (36, next)],
-            );
-        }
-    }
-    assert_clean(&image);
-    assert_eq!(FILE_TARGET_PREFIX, b"iNode");
-    Linked {
-        image,
-        private,
-        d,
-        links,
-    }
+    let volume = test_links::linked(&Blank::default(), chained);
+    assert_clean(&volume.image);
+    volume
 }
 
 fn reason(r: atlas_fs_core::error::Result<()>) -> String {

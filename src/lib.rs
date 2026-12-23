@@ -121,6 +121,10 @@ mod scan;
 pub mod test_blank;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
+#[allow(missing_docs)]
+pub mod test_links;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
 #[allow(dead_code, missing_docs)]
 pub mod test_volume;
 pub mod unicode;

@@ -18,6 +18,11 @@
 //! with a reader that ends early). Parents, items, names and sizes come from
 //! the bytes after the opcode.
 //!
+//! Flag bit 5 starts from a volume with three hard links to one file (chained
+//! as a Mac does with bit 6), and the script renames and removes names
+//! (`rename_name`, `remove_name`). There is no model: nothing may panic, and
+//! on an undamaged volume every file still listed reads the shared content.
+//!
 //! On an undamaged image the writer must do what a model says (duplicates
 //! refused by the volume's own name comparison, a folder moved into itself
 //! refused, a folder with items not removed, everything else done, or
@@ -43,6 +48,7 @@ use atlas_fs_core::io::block::{MemSource, MemTarget};
 use atlas_hfsplus::check::check;
 use atlas_hfsplus::mount;
 use atlas_hfsplus::test_blank::{Blank, BlankJournal, blank};
+use atlas_hfsplus::test_links::linked;
 use atlas_hfsplus::write::{WriteOptions, mount_writable};
 use libfuzzer_sys::fuzz_target;
 
@@ -263,6 +269,82 @@ fn damage_at(image: &[u8], selector: u8, pos: usize) -> usize {
     spot % len
 }
 
+/// The linked volumes: index bit 0 journaled, bit 1 binary names, bit 2
+/// chained.
+fn linked_base(index: usize) -> &'static Vec<u8> {
+    static BASES: [OnceLock<Vec<u8>>; 8] = [const { OnceLock::new() }; 8];
+    BASES[index & 7].get_or_init(|| {
+        let spec = Blank {
+            hfsx: (index & 2 != 0).then_some(0xBC),
+            journal: (index & 1 != 0).then(BlankJournal::default),
+            ..Blank::default()
+        };
+        linked(&spec, index & 4 != 0).image
+    })
+}
+
+/// Every name in the top folder and the folders in it, as (folder, name, node).
+fn names(fs: &dyn FileSystem) -> Vec<(NodeId, String, NodeId)> {
+    let mut out: Vec<(NodeId, String, NodeId)> = list_names(fs, ROOT)
+        .into_iter()
+        .map(|(name, node)| (ROOT, name, node))
+        .collect();
+    for at in 0..out.len() {
+        let folder = out[at].2;
+        let inside = list_names(fs, folder);
+        out.extend(inside.into_iter().map(|(name, node)| (folder, name, node)));
+    }
+    out
+}
+
+fn linked_script(cur: &mut Cur<'_>, target: &Arc<MemTarget>, damaged: bool) {
+    let Ok(fs) = mount_writable(target.clone(), opts()) else {
+        return;
+    };
+    for _ in 0..MAX_OPS {
+        if cur.done() {
+            break;
+        }
+        let op = cur.u8() % 6;
+        let listed = names(&fs);
+        if listed.is_empty() {
+            break;
+        }
+        let (parent, name, node) = listed[usize::from(cur.u8()) % listed.len()].clone();
+        let other = listed[usize::from(cur.u8()) % listed.len()].2;
+        let new_name = name_from(cur);
+        // Refusals are fine; only the state they leave is judged.
+        let _ = match op {
+            0 => fs.remove_name(parent, &name),
+            1 => fs.rename_name(parent, &name, ROOT, &new_name),
+            2 => fs.rename_name(parent, &name, other, &new_name),
+            3 => fs.remove(node),
+            4 => fs.rename(node, ROOT, &new_name),
+            _ => fs.create_dir(ROOT, &new_name, &NewTimes::default()).map(|_| ()),
+        };
+    }
+    let closed = fs.close();
+    let Ok(ro) = mount(Arc::new(MemSource::new(target.snapshot()))) else {
+        assert!(damaged, "the volume no longer mounts");
+        return;
+    };
+    for (_, name, node) in names(&ro) {
+        let Ok(source) = ro.open(node, Stream::Data) else {
+            continue;
+        };
+        if !damaged {
+            let mut back = vec![0u8; source.len() as usize];
+            source.read_at(0, &mut back).expect("read");
+            assert_eq!(back, b"shared data", "{name:?} lost its content");
+        }
+    }
+    if !damaged {
+        closed.expect("close");
+        let report = check(Arc::new(MemSource::new(target.snapshot())));
+        assert!(report.is_clean(), "the checker found problems:\n{report}");
+    }
+}
+
 fuzz_target!(|input: &[u8]| {
     let mut cur = Cur {
         data: input,
@@ -272,7 +354,13 @@ fuzz_target!(|input: &[u8]| {
     let damaged = flags & 1 != 0;
     let journaled = flags & 2 != 0;
     let binary = flags & 0x10 != 0;
-    let mut image = base(usize::from(journaled) | (usize::from(binary) << 1)).clone();
+    let with_links = flags & 0x20 != 0;
+    let index = usize::from(journaled) | (usize::from(binary) << 1);
+    let mut image = if with_links {
+        linked_base(index | (usize::from(flags & 0x40 != 0) << 2)).clone()
+    } else {
+        base(index).clone()
+    };
     if damaged {
         for _ in 0..3 {
             let pos = usize::from(cur.u8()) | (usize::from(cur.u8()) << 8);
@@ -284,6 +372,10 @@ fuzz_target!(|input: &[u8]| {
         }
     }
     let target = Arc::new(MemTarget::new(image));
+    if with_links {
+        linked_script(&mut cur, &target, damaged);
+        return;
+    }
     let Ok(fs) = mount_writable(target.clone(), opts()) else {
         return;
     };
