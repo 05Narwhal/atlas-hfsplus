@@ -44,7 +44,8 @@ use atlas_fs_core::fs::{
     DirBatch, DirProgress, FileSystem, FileSystemWrite, JournalState, NewTimes, NodeId, Stream,
     Timestamp,
 };
-use atlas_fs_core::io::block::{MemSource, MemTarget};
+use atlas_fs_core::io::block::{BlockTarget, MemSource, MemTarget};
+use atlas_fs_core::repair::{RepairJournal, Saved};
 use atlas_hfsplus::check::check;
 use atlas_hfsplus::mount;
 use atlas_hfsplus::test_blank::{Blank, BlankJournal, blank};
@@ -149,6 +150,35 @@ fn opts() -> WriteOptions {
     WriteOptions {
         utc_offset_secs: 0,
         now: Arc::new(|| Timestamp::from_unix(1_700_000_000, 0)),
+        repair: None,
+    }
+}
+
+/// Takes every repair.
+#[derive(Debug)]
+struct Keep;
+
+impl RepairJournal for Keep {
+    fn save(&self, _: &str, _: &[Saved]) -> Result<(), Error> {
+        Ok(())
+    }
+    fn note(&self, _: &str, _: &str) {}
+}
+
+/// Flips two bytes of the allocation bitmap, so there is something to repair.
+fn upset_bitmap(image: &mut [u8], cur: &mut Cur<'_>) {
+    let word = |at: usize, image: &[u8]| {
+        image
+            .get(at..at + 4)
+            .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+    let start = word(1024 + 40, image).saturating_mul(word(1024 + 128, image));
+    for _ in 0..2 {
+        let at = start.saturating_add(usize::from(cur.u8()));
+        let mask = cur.u8();
+        if let Some(b) = image.get_mut(at) {
+            *b ^= mask;
+        }
     }
 }
 
@@ -355,6 +385,7 @@ fuzz_target!(|input: &[u8]| {
     let journaled = flags & 2 != 0;
     let binary = flags & 0x10 != 0;
     let with_links = flags & 0x20 != 0;
+    let repairing = flags & 0x80 != 0;
     let index = usize::from(journaled) | (usize::from(binary) << 1);
     let mut image = if with_links {
         linked_base(index | (usize::from(flags & 0x40 != 0) << 2)).clone()
@@ -376,7 +407,32 @@ fuzz_target!(|input: &[u8]| {
         linked_script(&mut cur, &target, damaged);
         return;
     }
-    let Ok(fs) = mount_writable(target.clone(), opts()) else {
+    let mut options = opts();
+    let mut seeded = None;
+    if repairing {
+        // A file, so that there are blocks a fault can mark free.
+        if let Ok(fs) = mount_writable(target.clone(), opts()) {
+            let data = content(9000, 7);
+            seeded = fs
+                .create_file(
+                    ROOT,
+                    "seedfile",
+                    &mut &data[..],
+                    data.len() as u64,
+                    &NewTimes::default(),
+                    &mut |_| ControlFlow::Continue(()),
+                )
+                .ok()
+                .map(|id| (id, data));
+            let _ = fs.close();
+        }
+        // The same volume with a fault of the space map, and a journal for the repair.
+        let mut upset = target.snapshot();
+        upset_bitmap(&mut upset, &mut cur);
+        let _ = target.write_at(0, &upset);
+        options = options.with_repair(Arc::new(Keep));
+    }
+    let Ok(fs) = mount_writable(target.clone(), options) else {
         return;
     };
 
@@ -385,6 +441,17 @@ fuzz_target!(|input: &[u8]| {
         entries: Vec::new(),
         taken: BTreeMap::new(),
     };
+
+    if let Some((id, data)) = seeded {
+        model.add(id, ROOT, "seedfile".to_owned(), Some(data));
+    }
+    // The repair runs inside the first write: one that always happens.
+    if repairing && let Ok(id) = fs.create_dir(ROOT, "repaired", &NewTimes::default()) {
+        model.add(id, ROOT, "repaired".to_owned(), None);
+    } else if repairing {
+        assert!(damaged, "the first write after a repair failed");
+        return;
+    }
 
     for _ in 0..MAX_OPS {
         if cur.done() {

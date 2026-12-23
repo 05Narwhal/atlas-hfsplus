@@ -56,6 +56,87 @@ pub struct CheckReport {
     pub folders: u64,
     /// Allocation blocks the forks and the special files hold.
     pub used_blocks: u32,
+    /// What the space check found, when the check got that far.
+    space: Option<(u64, SpaceFaults)>,
+    /// A B-tree or a special file cannot be read, or two owners share a block.
+    broken: bool,
+}
+
+/// Most stretches of each kind one repair takes; the rest wait for the next.
+const MOST_RUNS: usize = 4096;
+
+/// Where the allocation bitmap and the free count disagree with what the
+/// volume holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SpaceFaults {
+    /// Marked used in the bitmap, held by no fork and no structure.
+    pub lost: Vec<Run>,
+    /// Held by a fork or a structure, marked free.
+    pub missing: Vec<Run>,
+    /// `(header, bitmap)` free counts, when they differ.
+    pub free_count: Option<(u32, u32)>,
+    /// `missing` does not list every block: there were more stretches than it takes.
+    pub missing_cut_short: bool,
+}
+
+impl SpaceFaults {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lost.is_empty() && self.missing.is_empty() && self.free_count.is_none()
+    }
+}
+
+/// What a writer learns about a volume before it repairs anything on it.
+#[derive(Debug)]
+pub(crate) struct Survey {
+    pub faults: SpaceFaults,
+    /// The first problem that is not about space, or why the space could not
+    /// be checked: nothing is freed on such a volume.
+    pub damage: Option<String>,
+    /// A B-tree or a special file cannot be read, or two owners share a block:
+    /// the volume is not to be written.
+    pub broken: bool,
+}
+
+/// [`check`], sorted into what a repair may fix and what it may not.
+pub(crate) fn survey(source: Arc<dyn BlockSource>) -> Survey {
+    let mut report = check(source);
+    let broken = report.broken;
+    match report.space.take() {
+        Some((0, faults)) => Survey {
+            faults,
+            damage: None,
+            broken,
+        },
+        other => Survey {
+            faults: other.map(|(_, faults)| faults).unwrap_or_default(),
+            damage: Some(
+                report
+                    .problems
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "the check could not finish".to_owned()),
+            ),
+            broken,
+        },
+    }
+}
+
+/// Adds `block` to the stretches in `runs`; blocks come in ascending order.
+/// `false` when the list is full and the block is left out.
+fn extend(runs: &mut Vec<Run>, block: u32) -> bool {
+    if let Some(last) = runs.last_mut()
+        && last.start.saturating_add(last.count) == block
+    {
+        last.count = last.count.saturating_add(1);
+    } else if runs.len() < MOST_RUNS {
+        runs.push(Run {
+            start: block,
+            count: 1,
+        });
+    } else {
+        return false;
+    }
+    true
 }
 
 impl CheckReport {
@@ -128,6 +209,7 @@ fn guard<T>(report: &mut CheckReport, what: &str, result: Result<T>) -> Option<T
         Ok(value) => Some(value),
         Err(e) => {
             report.add(format!("{what}: {e}"));
+            report.broken = true;
             None
         }
     }
@@ -357,6 +439,7 @@ fn run(source: &Arc<dyn BlockSource>, report: &mut CheckReport) -> Result<()> {
         );
         if let Err(e) = walk_attributes(tree, &mut forks, &mut attribute_owners, report) {
             report.add(format!("attributes B-tree: {e}"));
+            report.broken = true;
         }
     }
     if catalog_ok && extents_ok {
@@ -553,6 +636,7 @@ impl Forks {
                     .find(|&&(s, c, _)| block >= s && block < s.saturating_add(c))
                     .map_or_else(|| "?".to_owned(), |&(_, _, owner)| owner_name(owner));
                 report.add(format!("block {block} is used by {who} and by {first}"));
+                report.broken = true;
             }
             self.claims.push((run.start, run.count, id));
         }
@@ -672,6 +756,7 @@ fn walk_attributes(
         owners.insert(key.file_id);
         let ty = crate::bytes::be_u32(record.data, 0).unwrap_or(0);
         let record_extents = match ty {
+            0x10 => continue,
             0x20 => record
                 .data
                 .get(8..)
@@ -680,6 +765,13 @@ fn walk_attributes(
             0x30 => record.data.get(8..).and_then(parse_extent_record),
             _ => None,
         };
+        // A record this cannot read may hold blocks nothing else claims.
+        if record_extents.is_none() {
+            report.add(format!(
+                "an attribute record of file {} is of an unknown kind or cut short",
+                key.file_id
+            ));
+        }
         if let Some(extents) = record_extents {
             let runs: Vec<Run> = extents
                 .iter()
@@ -1010,6 +1102,17 @@ fn check_space(
         }
     }
 
+    // The end of the volume as the header counts it is never freed, wherever
+    // the alternate header really is.
+    let end_of_area = u64::from(total)
+        .saturating_mul(bs)
+        .saturating_sub(1024)
+        .checked_div(bs)
+        .unwrap_or(0);
+    let others = u64::try_from(report.problems.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(report.omitted);
+    let mut faults = SpaceFaults::default();
     let mut free: u32 = 0;
     let mut wrong: u32 = 0;
     for block in 0..total {
@@ -1021,6 +1124,12 @@ fn check_space(
         }
         let wanted = forks.claimed.get(block) || structural.get(block);
         if used_in_bitmap != wanted {
+            if wanted {
+                faults.missing_cut_short |= !extend(&mut faults.missing, block);
+            } else if u64::from(block) < end_of_area {
+                // What does not fit waits for the next mount.
+                let _ = extend(&mut faults.lost, block);
+            }
             wrong = wrong.saturating_add(1);
             if wrong <= 10 {
                 report.add(if wanted {
@@ -1042,6 +1151,8 @@ fn check_space(
             "freeBlocks is {} but the bitmap has {free} free blocks",
             vh.free_blocks
         ));
+        faults.free_count = Some((vh.free_blocks, free));
     }
+    report.space = Some((others, faults));
     Ok(())
 }

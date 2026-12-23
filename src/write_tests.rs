@@ -35,6 +35,7 @@ const NOW_UNIX: i64 = 1_700_000_000;
 pub(crate) fn opts() -> WriteOptions {
     WriteOptions {
         utc_offset_secs: 0,
+        repair: None,
         now: Arc::new(|| Timestamp::from_unix(NOW_UNIX, 0)),
     }
 }
@@ -901,6 +902,7 @@ fn mount_clock(image: Vec<u8>) -> (Arc<MemTarget>, HfsPlusWrite, Arc<AtomicI64>)
     let c = Arc::clone(&clock);
     let options = WriteOptions {
         utc_offset_secs: 0,
+        repair: None,
         now: Arc::new(move || Timestamp::from_unix(c.load(AtomicOrdering::SeqCst), 0)),
     };
     let target = Arc::new(MemTarget::new(image));

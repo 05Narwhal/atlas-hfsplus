@@ -70,6 +70,8 @@
 
 #[path = "write_links.rs"]
 mod write_links;
+#[path = "write_repair.rs"]
+mod write_repair;
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -84,6 +86,7 @@ use atlas_fs_core::fs::{
     WriteSupport, XattrInfo,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, WritableSlice};
+use atlas_fs_core::repair::RepairJournal;
 
 use crate::alloc::{Allocator, Checkpoint, Run};
 use crate::btree_write::{TreeCheckpoint, TreeWriter, write_dirty_nodes, write_fork_bytes};
@@ -185,6 +188,9 @@ pub struct WriteOptions {
     pub utc_offset_secs: i32,
     /// The clock. Tests inject a fixed one.
     pub now: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+    /// Keeps the old bytes of a repair, and allows one: with a journal the mount checks the
+    /// whole volume, and the first write puts the space map right (see [`atlas_fs_core::repair`]).
+    pub repair: Option<Arc<dyn RepairJournal>>,
 }
 
 impl WriteOptions {
@@ -193,7 +199,14 @@ impl WriteOptions {
         Self {
             utc_offset_secs,
             now: Arc::new(|| Timestamp::from_system_time(std::time::SystemTime::now())),
+            repair: None,
         }
+    }
+
+    /// The same options with a journal for repairs, which allows them.
+    pub fn with_repair(mut self, journal: Arc<dyn RepairJournal>) -> Self {
+        self.repair = Some(journal);
+        self
     }
 }
 
@@ -865,6 +878,8 @@ struct Volume {
     pending_snap: Option<Snapshot>,
     /// Link records per hard link number, counted when first needed.
     link_census: Option<std::collections::HashMap<u32, u32>>,
+    /// What the mount found to put right, until the first write has seen to it.
+    repair: Option<write_repair::Repair>,
 }
 
 /// Creations a batch holds before it commits.
@@ -1124,6 +1139,9 @@ impl Volume {
         // committed (or put back) before it starts.
         if self.pending > 0 && (!defer || self.pending_full()) {
             self.flush_pending(reader, source)?;
+        }
+        if self.repair.is_some() {
+            self.run_repair(reader, source)?;
         }
         let snap = self.snapshot();
         self.touched = false;
@@ -2285,6 +2303,10 @@ pub fn mount_writable_with(
         area,
     };
     let hfsx = meta.vh.is_hfsx();
+    let repair = match &opts.repair {
+        Some(journal) => write_repair::plan(&source, Arc::clone(journal), reader.info().name)?,
+        None => None,
+    };
     let volume = Volume {
         target,
         meta,
@@ -2304,6 +2326,7 @@ pub fn mount_writable_with(
         pending: 0,
         pending_snap: None,
         link_census: None,
+        repair,
     };
     Ok(HfsPlusWrite {
         volume: Mutex::new(volume),

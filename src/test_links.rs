@@ -90,6 +90,7 @@ pub fn linked(spec: &Blank, chained: bool) -> Linked {
     let target = Arc::new(MemTarget::new(blank(spec)));
     let options = WriteOptions {
         utc_offset_secs: 0,
+        repair: None,
         now: Arc::new(|| Timestamp::from_unix(1_700_000_000, 0)),
     };
     let fs = mount_writable(target.clone(), options).expect("mount_writable");

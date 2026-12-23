@@ -49,6 +49,7 @@ The `btree`, `extents` (fork mapping), `catalog`, `compression` and `unicode` mo
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
 - **Writing is explicit.** `mount` never writes; only `write::mount_writable` does, after its checks: a locked or inconsistent volume, one that was not unmounted cleanly and has no current journal, or one inside an HFS wrapper is refused. A journaled volume is written through its journal, which gets its header first if no Mac has initialised it yet. A file with several names (hard links) is renamed and removed one name at a time (`rename_name`, `remove_name`), its data going with the last one; folder hard links (Time Machine) are not changed.
+- **Repair inside a write.** With a repair journal (`WriteOptions::with_repair`) the mount checks the whole volume and the first change puts the space map right, as `fsck.hfsplus -fp` does without asking: blocks nothing holds are freed, blocks of files marked free are marked used, and the free count is corrected, after the journal has kept the sectors as they were. Nothing is freed when the check finds anything else wrong, a volume whose used blocks are marked free and cannot be repaired is refused, and without a journal nothing changes and nothing extra is read.
 - **Fuzzed.** `cargo-fuzz` targets in `fuzz/` run the parsers and the writer on arbitrary bytes.
 
 ## Feature flags
@@ -128,7 +129,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Check | - | generated images (`release:HFS+ (HFSX, journaled)`): fsck.hfsplus -fn, also on volumes mkfs and the Linux driver made, which that driver then reads and writes (tools/y5/hfs-native.sh); Linux fsck does not replay a journal |
 | Crash safety | - | generated images (`release:HFS+ (HFSX, journaled)`) |
 | Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |
-| Repair inside a write | - | not supported: contract in Y5 A1, engine work later |
+| Repair inside a write | - | generated images (`test:lost_blocks_and_a_stale_count_are_put_right_by_the_first_write`): blocks nothing holds are freed, blocks of files marked free are marked used and the free count corrected, as fsck.hfsplus -fp does, with a repair journal that keeps the old bytes first; nothing is freed when anything else is wrong, and a volume whose used blocks are marked free and cannot be repaired is then refused; judged by fsck.hfsplus on volumes mkfs.hfsplus made and the Linux driver filled |
 
 Limits and unsupported features:
 

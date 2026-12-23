@@ -131,6 +131,8 @@ pub mod unicode;
 pub mod volume_header;
 pub mod write;
 #[cfg(test)]
+mod write_repair_tests;
+#[cfg(test)]
 mod write_tests;
 
 /// CNID of the extents overflow file.

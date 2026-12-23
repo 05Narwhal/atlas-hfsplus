@@ -363,6 +363,38 @@ impl Allocator {
         Ok(merged)
     }
 
+    /// Marks `runs`, blocks something already holds, used. Fails, changing nothing, on a
+    /// run outside the volume or a block already marked used.
+    pub fn claim(&mut self, runs: &[Run]) -> Result<()> {
+        let cp = self.checkpoint();
+        let result = self.claim_inner(runs);
+        if result.is_err() {
+            self.rollback(cp);
+        }
+        result
+    }
+
+    fn claim_inner(&mut self, runs: &[Run]) -> Result<()> {
+        for run in runs {
+            if run.count == 0 {
+                continue;
+            }
+            let end = run
+                .start
+                .checked_add(run.count)
+                .filter(|&end| end <= self.total_blocks)
+                .ok_or_else(|| out_of_bounds(run.start, run.count, self.total_blocks))?;
+            let used = self.find_bit(run.start, end, true)?;
+            if used < end {
+                return Err(corrupt(used, "claiming a block that is already used"));
+            }
+            self.set_range(run.start, run.count, true)?;
+            self.undo.push((run.start, run.count, false));
+            self.free = self.free.saturating_sub(run.count);
+        }
+        Ok(())
+    }
+
     /// Marks `runs` free again. Fails, changing nothing, on a run outside the
     /// volume, a run that touches a reserved block, or a block that is
     /// already free.
