@@ -112,6 +112,8 @@ mod journal_write;
 #[cfg(test)]
 mod journal_write_tests;
 pub mod links;
+#[cfg(test)]
+mod native_tests;
 mod scan;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]

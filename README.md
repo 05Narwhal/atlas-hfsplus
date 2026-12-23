@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/atlas-hfsplus.svg)](https://crates.io/crates/atlas-hfsplus) [![docs](https://img.shields.io/badge/docs-disk--atlas.julianloy.com-blue)](https://disk-atlas.julianloy.com/docs) [![CI](https://github.com/05Narwhal/atlas-hfsplus/actions/workflows/ci.yml/badge.svg)](https://github.com/05Narwhal/atlas-hfsplus/actions/workflows/ci.yml) ![License](https://img.shields.io/crates/l/atlas-hfsplus.svg)
 
-**A read-only HFS+ and HFSX reader, and the B-tree, fork and compression foundation the other Apple readers build on.**
+**An HFS+ and HFSX reader and writer, and the B-tree, fork and compression foundation the other Apple readers build on.**
 
 HFS+ is the Mac OS Extended format used on Macs, iPods and Time Machine drives before APFS. HFSX is its case-sensitive variant. `atlas-hfsplus` mounts both from any `BlockSource` and implements `atlas_fs_core::fs::FileSystem`.
 
@@ -48,8 +48,8 @@ The `btree`, `extents` (fork mapping), `catalog`, `compression` and `unicode` mo
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
-- **Read-only.** Nothing in this crate writes to a disk or image.
-- **Fuzzed.** A `cargo-fuzz` target in `fuzz/` runs the parser on arbitrary bytes.
+- **Writing is explicit.** `mount` never writes; only `write::mount_writable` does, after its checks: a locked or inconsistent volume, one that was not unmounted cleanly and has no current journal, or one inside an HFS wrapper is refused. A journaled volume is written through its journal.
+- **Fuzzed.** `cargo-fuzz` targets in `fuzz/` run the parsers and the writer on arbitrary bytes.
 
 ## Feature flags
 
@@ -77,7 +77,7 @@ MPL-2.0 (see [LICENSE](LICENSE)). Releases before 26.1.1-a were published under 
 <!-- atlas-family -->
 ## The atlas family
 
-`atlas-hfsplus` is one of the `atlas-*` crates: read-only, safe-Rust readers for disk formats, built for [Disk Atlas](https://github.com/05Narwhal/DiskAtlas), a fast cross-platform file explorer that reads disks the host OS cannot. They share the traits in [`atlas-fs-core`](https://github.com/05Narwhal/atlas-fs-core).
+`atlas-hfsplus` is one of the `atlas-*` crates: safe-Rust readers, and for many formats writers, for disks and disk images, built for [Disk Atlas](https://github.com/05Narwhal/DiskAtlas), a fast cross-platform file explorer that reads disks the host OS cannot. They share the traits in [`atlas-fs-core`](https://github.com/05Narwhal/atlas-fs-core).
 
 | Crate | What it reads |
 |---|---|
@@ -114,10 +114,10 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Read data | generated images (`release:HFS+ (HFSX, journaled)`) | - |
 | Journal | generated images (`release:HFS+ (HFSX, journaled)`): dirty journal replayed in memory, never written on a read | generated images (`release:HFS+ (HFSX, journaled)`): 764 cut images on journaled volumes: old or new state |
 | Compression | implemented: decmpfs: zlib, LZVN, LZFSE | - |
-| Extended attributes | implemented | - |
+| Extended attributes | generated images (`doc:tools/y5/hfs-native.sh`) | - |
 | Resource forks | implemented | - |
-| Hard links | implemented: to files and folders | - |
-| Symbolic links | implemented | - |
+| Hard links | generated images (`doc:tools/y5/hfs-native.sh`): to files and folders; files compared with the Linux driver | - |
+| Symbolic links | generated images (`doc:tools/y5/hfs-native.sh`) | - |
 | Case folding | implemented: HFSX is case-sensitive; HFS+ folds | - |
 | ACLs | partial: the ACL is an extended attribute, readable raw and not interpreted | - |
 | Encryption | n/a: FileVault 2 is Core Storage (atlas-corestorage) | n/a |
@@ -125,7 +125,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Rename and move | - | generated images (`release:HFS+ (HFSX, journaled)`) |
 | Remove | - | generated images (`release:HFS+ (HFSX, journaled)`) |
 | Overwrite | - | generated images (`release:HFS+ (HFSX, journaled)`) |
-| Check | - | generated images (`release:HFS+ (HFSX, journaled)`): fsck.hfsplus -fn; Linux fsck does not replay a journal |
+| Check | - | generated images (`release:HFS+ (HFSX, journaled)`): fsck.hfsplus -fn, also on volumes mkfs and the Linux driver made, which that driver then reads and writes (tools/y5/hfs-native.sh); Linux fsck does not replay a journal |
 | Crash safety | - | generated images (`release:HFS+ (HFSX, journaled)`) |
 | Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |
 | Repair inside a write | - | not supported: contract in Y5 A1, engine work later |
@@ -133,6 +133,8 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 Limits and unsupported features:
 
 - A volume inside an HFS wrapper, and a volume that needs First Aid, are read and not written.
+- Hard links are read; a hard-linked file or folder is not renamed or removed.
+- A journal no Mac has initialised yet (Linux's mkfs.hfsplus -J) is refused for writing.
 
 Names: up to 255 UTF-16 units, UTF-16, decomposed form on disk; refused: colon is stored as a slash.
 <!-- /capabilities:hfsplus -->

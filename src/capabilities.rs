@@ -16,10 +16,12 @@ const HFSPLUS_READ: &[Cell] = &[
         .proof("release:HFS+ (HFSX, journaled)")
         .note("dirty journal replayed in memory, never written on a read"),
     Cell::new(F::Compression, L::Implemented).note("decmpfs: zlib, LZVN, LZFSE"),
-    Cell::new(F::Xattrs, L::Implemented),
+    Cell::new(F::Xattrs, L::GeneratedImages).proof("doc:tools/y5/hfs-native.sh"),
     Cell::new(F::ResourceForks, L::Implemented),
-    Cell::new(F::HardLinks, L::Implemented).note("to files and folders"),
-    Cell::new(F::SymLinks, L::Implemented),
+    Cell::new(F::HardLinks, L::GeneratedImages)
+        .proof("doc:tools/y5/hfs-native.sh")
+        .note("to files and folders; files compared with the Linux driver"),
+    Cell::new(F::SymLinks, L::GeneratedImages).proof("doc:tools/y5/hfs-native.sh"),
     Cell::new(F::CaseFolding, L::Implemented).note("HFSX is case-sensitive; HFS+ folds"),
     Cell::new(F::Acls, L::Partial)
         .note("the ACL is an extended attribute, readable raw and not interpreted"),
@@ -37,7 +39,7 @@ const HFSPLUS_WRITE: &[Cell] = &[
         .note("764 cut images on journaled volumes: old or new state"),
     Cell::new(F::Check, L::GeneratedImages)
         .proof("release:HFS+ (HFSX, journaled)")
-        .note("fsck.hfsplus -fn; Linux fsck does not replay a journal"),
+        .note("fsck.hfsplus -fn, also on volumes mkfs and the Linux driver made, which that driver then reads and writes (tools/y5/hfs-native.sh); Linux fsck does not replay a journal"),
     Cell::new(F::CrashSafety, L::GeneratedImages).proof("release:HFS+ (HFSX, journaled)"),
     Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows"),
     Cell::new(F::RepairInWrite, L::NotSupported).note("contract in Y5 A1, engine work later"),
@@ -54,6 +56,8 @@ pub const CAPABILITIES: &[Capabilities] = &[Capabilities::new(
 .crate_name("atlas-hfsplus")
 .limits(&[
     "A volume inside an HFS wrapper, and a volume that needs First Aid, are read and not written.",
+    "Hard links are read; a hard-linked file or folder is not renamed or removed.",
+    "A journal no Mac has initialised yet (Linux's mkfs.hfsplus -J) is refused for writing.",
 ])
 .name_rule(
     NameRule::new(255, NameUnit::Utf16, "UTF-16, decomposed form on disk")
