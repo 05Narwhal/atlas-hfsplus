@@ -36,7 +36,7 @@ const HFSPLUS_WRITE: &[Cell] = &[
     Cell::new(F::Overwrite, L::GeneratedImages).proof("release:HFS+ (HFSX, journaled)"),
     Cell::new(F::Journal, L::GeneratedImages)
         .proof("release:HFS+ (HFSX, journaled)")
-        .note("764 cut images on journaled volumes: old or new state"),
+        .note("764 cut images on journaled volumes: old or new state; a journal never initialised (mkfs -J) gets its header with the first write"),
     Cell::new(F::Check, L::GeneratedImages)
         .proof("release:HFS+ (HFSX, journaled)")
         .note("fsck.hfsplus -fn, also on volumes mkfs and the Linux driver made, which that driver then reads and writes (tools/y5/hfs-native.sh); Linux fsck does not replay a journal"),
@@ -56,8 +56,8 @@ pub const CAPABILITIES: &[Capabilities] = &[Capabilities::new(
 .crate_name("atlas-hfsplus")
 .limits(&[
     "A volume inside an HFS wrapper, and a volume that needs First Aid, are read and not written.",
-    "Hard links are read; a hard-linked file or folder is not renamed or removed.",
-    "A journal no Mac has initialised yet (Linux's mkfs.hfsplus -J) is refused for writing.",
+    "A file's hard links are renamed and removed one name at a time; none is made, and a linked file's data is not replaced.",
+    "Folder hard links (Time Machine backups) are read and not changed.",
 ])
 .name_rule(
     NameRule::new(255, NameUnit::Utf16, "UTF-16, decomposed form on disk")

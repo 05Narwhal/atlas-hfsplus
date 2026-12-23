@@ -987,7 +987,6 @@ fn the_journal_refusals_say_why_and_write_nothing() {
     assert!(refusal(flags(2)).contains("another device"));
     assert!(refusal(flags(0)).contains("another device"));
     assert!(refusal(flags(1 | 2)).contains("another device"));
-    assert!(refusal(flags(1 | 4)).contains("initialised"));
 
     let mut image = base.clone();
     edit_journal(&mut image, |image, at, _| image[at..at + 4].fill(0));
@@ -1026,6 +1025,37 @@ fn the_journal_refusals_say_why_and_write_nothing() {
     let mut stale_dirty = dirty;
     set_vh(&mut stale_dirty, |vh| put32(vh, 8, 0x4154_4C53));
     assert!(refusal(stale_dirty).contains("cleanly"));
+}
+
+#[test]
+fn a_journal_never_initialised_gets_its_header_with_the_first_change() {
+    for config in [CONFIGS[0], CONFIGS[2]] {
+        let mut base = jvolume(config, None);
+        let (at, size) = journal_at(&base);
+        base[at..at + size as usize].fill(0);
+        let jib = jib_at(&base);
+        put32(&mut base, jib, 1 | 4);
+
+        // Mounting and closing write nothing.
+        let (target, fs) = mount_j(base.clone());
+        fs.close().unwrap();
+        assert_eq!(target.snapshot(), base);
+
+        let (target, fs) = mount_j(base);
+        file(&fs, ROOT, "first", b"journaled from the start");
+        fs.close().unwrap();
+        let image = target.snapshot();
+        assert_eq!(get32(&image, jib), 1, "the flag is cleared");
+        assert_eq!(header_of(&image).last_mounted_version, 0x4846_534A);
+        assert_journal_empty(&image);
+        assert_clean(&image);
+
+        // And it is an ordinary journal from then on.
+        let (target, fs) = mount_j(image);
+        dir(&fs, ROOT, "second");
+        fs.close().unwrap();
+        assert_clean(&target.snapshot());
+    }
 }
 
 #[test]

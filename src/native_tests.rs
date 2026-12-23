@@ -6,11 +6,13 @@
 //! Our writer on a volume another system made: the Linux driver filled it (Disk Atlas's
 //! `tools/y5/hfs-populate.sh`, on `mkfs.hfsplus` volumes: plain, HFSX and journaled), and
 //! `fsck.hfsplus` and the kernel judge the result afterwards (`tools/y5/hfs-native.sh`).
+//! The journaled volume comes as `mkfs.hfsplus -J` leaves it, its journal never initialised.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use atlas_fs_core::error::Error;
+use atlas_fs_core::fs::Allowed;
 use atlas_fs_core::fs::{FileSystem, FileSystemWrite, NewTimes, NodeId};
 use atlas_fs_core::io::block::MemSource;
 
@@ -47,10 +49,7 @@ fn writes_on_a_volume_linux_made() {
     ) else {
         panic!("set ATLAS_HFSPLUS_NATIVE and ATLAS_HFSPLUS_NATIVE_OUT");
     };
-    // Linux's mkfs leaves a new journal for a Mac's first mount to initialise.
-    std::fs::copy(&input, &output).unwrap();
-    crate::journal_write_tests::init_journal(&output);
-    let (target, fs) = mount(std::fs::read(&output).unwrap());
+    let (target, fs) = mount(std::fs::read(&input).unwrap());
     let native = at(&fs, &["Native"]);
     // What must be in the finished volume, by path under `Native`.
     let mut expected: Vec<(Vec<String>, Vec<u8>)> = Vec::new();
@@ -149,17 +148,25 @@ fn writes_on_a_volume_linux_made() {
         fs.remove(child(&fs, frag, &format!("h{i:03}"))).unwrap();
     }
 
-    // Hard links are read and never changed.
-    for path in [
-        &["Native", "edit", "keep.txt"][..],
-        &["Native", "edit", "keep-link.txt"],
-        &["Native", "names", "grow-link.bin"],
+    // Hard links are changed one name at a time. `keep.txt` has three names: one moves, two
+    // go (in a Mac's chain: the middle and an end). `grow.bin` loses both, and so its data.
+    let linked = child(&fs, edit, "keep.txt");
+    let kept = read_all(&fs, linked);
+    assert!(matches!(fs.remove(linked), Err(Error::ReadOnly { .. })));
+    assert_eq!(fs.write_support(linked).links, Allowed::Yes);
+    fs.rename_name(edit, "keep-link.txt", ours, "keep moved.txt")
+        .unwrap();
+    want(&["ours", "keep moved.txt"], &kept);
+    fs.remove_name(names, "keep-third.txt").unwrap();
+    fs.remove_name(edit, "keep.txt").unwrap();
+    fs.remove_name(edit, "grow.bin").unwrap();
+    fs.remove_name(names, "grow-link.bin").unwrap();
+    for (parent, name) in [
+        (edit, "keep.txt"),
+        (edit, "grow.bin"),
+        (names, "grow-link.bin"),
     ] {
-        let node = at(&fs, path);
-        assert!(
-            matches!(fs.remove(node), Err(Error::ReadOnly { .. })),
-            "{path:?} is a hard link"
-        );
+        assert_eq!(fs.lookup(parent, name).unwrap(), None, "{name}");
     }
 
     // The attribute the kernel put on a file stays through an overwrite.

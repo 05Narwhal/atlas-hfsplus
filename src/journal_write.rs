@@ -49,7 +49,7 @@ use crate::bytes::{be_u32, be_u64};
 use crate::journal::{
     BLHDR_CHECKSUM_FIELD, BLHDR_LEN, BLOCK_INFO_LEN, CHECK_CHECKSUMS, FIRST_HEADER,
     HEADER_CHECKSUM_FIELD, HEADER_CHECKSUM_LEN, HEADER_LEN, Header, JIB_IN_FS, JIB_LEN,
-    JIB_NEED_INIT, JIB_ON_OTHER_DEVICE, JOURNAL_ALIGN, JournalState, Order, block_checksum,
+    JIB_NEED_INIT, JIB_ON_OTHER_DEVICE, JOURNAL_ALIGN, JournalState, MAGIC, Order, block_checksum,
 };
 use crate::volume_header::VolumeHeader;
 
@@ -59,8 +59,13 @@ pub(crate) const REPLAY_REASON: &str =
 /// Why a journal on another device is not written.
 const EXTERNAL_REASON: &str =
     "the journal is on another device (or not in this volume): writing to it is not supported";
-/// Why a journal that is to be initialised is not written.
-const INIT_REASON: &str = "the journal has not been initialised yet (a Mac does that at its next mount): connect to a Mac first";
+/// Why a journal that is to be initialised cannot be.
+const INIT_REASON: &str =
+    "the journal has not been initialised and its place or size does not allow it: run First Aid";
+/// The `endian` word of a journal header, as written by the machine.
+const ENDIAN_MARK: u32 = 0x1234_5678;
+/// The largest block list header an initialised journal gets (macOS's).
+const INIT_BLHDR: u64 = 16 * 1024;
 
 /// Most bytes one `block_info` covers.
 const MAX_ENTRY: u64 = 64 * 1024;
@@ -205,6 +210,10 @@ pub(crate) struct JournalWriter {
     /// The journal is stale (last mounted by a non-journaling implementation)
     /// and not empty: it must be reset before `'HFSJ'` is written.
     stale: bool,
+    /// The journal info block says the journal is still to be initialised:
+    /// its device byte. [`reset`](Self::reset) writes the header and then
+    /// clears the flag.
+    init: Option<u64>,
     /// Tests: pretend the ring has only this much room.
     #[cfg(test)]
     room: Option<u64>,
@@ -237,9 +246,6 @@ impl JournalWriter {
         let flags = be_u32(&jib, 0).unwrap_or(0);
         let offset = be_u64(&jib, 36).unwrap_or(0);
         let size = be_u64(&jib, 44).unwrap_or(0);
-        if flags & JIB_NEED_INIT != 0 {
-            return Err(refuse(INIT_REASON));
-        }
         if flags & JIB_IN_FS == 0 || flags & JIB_ON_OTHER_DEVICE != 0 {
             return Err(refuse(EXTERNAL_REASON));
         }
@@ -247,6 +253,11 @@ impl JournalWriter {
             return Err(refuse(
                 "the journal info block puts the journal outside the volume: run First Aid",
             ));
+        }
+        if flags & JIB_NEED_INIT != 0 {
+            // Nothing was ever written to it, so there is nothing to replay
+            // and it covers no interrupted change.
+            return Self::uninitialised(source, offset, size, jib_at);
         }
         // The journal's own header first: a damaged one says so.
         let live = vh.last_mounted_journaled();
@@ -281,8 +292,70 @@ impl JournalWriter {
             return Err(refuse("the journal is too small to hold a header"));
         }
         source.read_at(base, &mut raw)?;
-        let header =
-            Header::parse(&raw, size).map_err(|e| refusal_damaged("journal header", &e))?;
+        Self::from_header(source, base, size, &raw, live)
+    }
+
+    /// The journal of an uninitialised region, with the header a first mount
+    /// gives it: empty, in blocks of the device's sector size. Reads only.
+    fn uninitialised(
+        source: &Arc<dyn BlockSource>,
+        base: u64,
+        size: u64,
+        jib_at: u64,
+    ) -> Result<Self> {
+        let jhdr = u64::from(source.sector_size()).max(JOURNAL_ALIGN);
+        if !base.is_multiple_of(jhdr) || !size.is_multiple_of(jhdr) || jhdr > 65536 {
+            return Err(refuse(INIT_REASON));
+        }
+        // No more blocks in a list than the journal has, as macOS checks.
+        let blhdr = INIT_BLHDR.min(
+            size.checked_div(jhdr)
+                .unwrap_or(0)
+                .saturating_mul(BLOCK_INFO_LEN),
+        );
+        let blhdr = blhdr.saturating_sub(blhdr.checked_rem(jhdr).unwrap_or(0));
+        if blhdr == 0 {
+            return Err(refuse(INIT_REASON));
+        }
+        let order = Order::Little;
+        let mut block = vec![0u8; usize::try_from(jhdr).map_err(|_| refuse(INIT_REASON))?];
+        put32(order, &mut block, 0, MAGIC);
+        put32(order, &mut block, 4, ENDIAN_MARK);
+        put64(order, &mut block, 8, jhdr);
+        put64(order, &mut block, 16, jhdr);
+        put64(order, &mut block, 24, size);
+        put32(order, &mut block, 32, u32::try_from(blhdr).unwrap_or(0));
+        put32(order, &mut block, 40, u32::try_from(jhdr).unwrap_or(0));
+        put32(order, &mut block, 44, 1);
+        let raw: [u8; HEADER_LEN] = block
+            .first_chunk()
+            .copied()
+            .ok_or_else(|| refuse(INIT_REASON))?;
+        let header = Header::parse(&raw, size).map_err(|_| refuse(INIT_REASON))?;
+        base.checked_add(size)
+            .filter(|e| *e <= source.len())
+            .ok_or_else(|| refuse(INIT_REASON))?;
+        Ok(Self {
+            base,
+            header,
+            block,
+            live: false,
+            stale: false,
+            init: Some(jib_at),
+            #[cfg(test)]
+            room: None,
+        })
+    }
+
+    /// [`Self::open_region`] once the header bytes are read.
+    fn from_header(
+        source: &Arc<dyn BlockSource>,
+        base: u64,
+        size: u64,
+        raw: &[u8; HEADER_LEN],
+        live: bool,
+    ) -> Result<Self> {
+        let header = Header::parse(raw, size).map_err(|e| refusal_damaged("journal header", &e))?;
         if header.old_magic {
             return Err(refuse(
                 "the journal uses the old header format: writing to it is not supported",
@@ -313,6 +386,7 @@ impl JournalWriter {
             block,
             live,
             stale,
+            init: None,
             #[cfg(test)]
             room: None,
         })
@@ -323,10 +397,10 @@ impl JournalWriter {
         self.live
     }
 
-    /// Whether the journal holds stale transactions that
-    /// [`reset`](Self::reset) must clear before `'HFSJ'` is written.
+    /// Whether the journal holds stale transactions, or no header yet, so
+    /// [`reset`](Self::reset) must run before `'HFSJ'` is written.
     pub(crate) fn needs_reset(&self) -> bool {
-        self.stale
+        self.stale || self.init.is_some()
     }
 
     /// The journal header as the writer last left it, for tests.
@@ -393,6 +467,17 @@ impl JournalWriter {
         self.header.start = at;
         self.header.end = at;
         self.stale = false;
+        if let Some(jib_at) = self.init {
+            // Only now that the header is on disk: a crash before this leaves
+            // the journal still to be initialised.
+            let mut sector = vec![0u8; self.block.len()];
+            target.read_at(jib_at, &mut sector)?;
+            let flags = be_u32(&sector, 0).unwrap_or(0) & !JIB_NEED_INIT;
+            put32(Order::Big, &mut sector, 0, flags);
+            target.write_at(jib_at, &sector)?;
+            target.flush()?;
+            self.init = None;
+        }
         Ok(())
     }
 

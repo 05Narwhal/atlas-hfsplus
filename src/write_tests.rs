@@ -926,6 +926,9 @@ fn file_record(fs: &HfsPlusWrite, node: NodeId) -> FileRecord {
     }
 }
 
+#[path = "write_links_tests.rs"]
+mod links;
+
 /// Rewrites the file record `name` of folder `parent` in a clean `image`.
 fn edit_file(image: &mut Vec<u8>, parent: u32, name: &str, edit: impl FnOnce(&mut FileRecord)) {
     let ro = crate::mount(Arc::new(MemSource::new(image.clone()))).unwrap();

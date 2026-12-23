@@ -48,7 +48,7 @@ The `btree`, `extents` (fork mapping), `catalog`, `compression` and `unicode` mo
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
-- **Writing is explicit.** `mount` never writes; only `write::mount_writable` does, after its checks: a locked or inconsistent volume, one that was not unmounted cleanly and has no current journal, or one inside an HFS wrapper is refused. A journaled volume is written through its journal.
+- **Writing is explicit.** `mount` never writes; only `write::mount_writable` does, after its checks: a locked or inconsistent volume, one that was not unmounted cleanly and has no current journal, or one inside an HFS wrapper is refused. A journaled volume is written through its journal, which gets its header first if no Mac has initialised it yet. A file with several names (hard links) is renamed and removed one name at a time (`rename_name`, `remove_name`), its data going with the last one; folder hard links (Time Machine) are not changed.
 - **Fuzzed.** `cargo-fuzz` targets in `fuzz/` run the parsers and the writer on arbitrary bytes.
 
 ## Feature flags
@@ -112,7 +112,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 |---|---|---|
 | Browse | generated images (`release:HFS+ (HFSX, journaled)`) | - |
 | Read data | generated images (`release:HFS+ (HFSX, journaled)`) | - |
-| Journal | generated images (`release:HFS+ (HFSX, journaled)`): dirty journal replayed in memory, never written on a read | generated images (`release:HFS+ (HFSX, journaled)`): 764 cut images on journaled volumes: old or new state |
+| Journal | generated images (`release:HFS+ (HFSX, journaled)`): dirty journal replayed in memory, never written on a read | generated images (`release:HFS+ (HFSX, journaled)`): 764 cut images on journaled volumes: old or new state; a journal never initialised (mkfs -J) gets its header with the first write |
 | Compression | implemented: decmpfs: zlib, LZVN, LZFSE | - |
 | Extended attributes | generated images (`doc:tools/y5/hfs-native.sh`) | - |
 | Resource forks | implemented | - |
@@ -133,8 +133,8 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 Limits and unsupported features:
 
 - A volume inside an HFS wrapper, and a volume that needs First Aid, are read and not written.
-- Hard links are read; a hard-linked file or folder is not renamed or removed.
-- A journal no Mac has initialised yet (Linux's mkfs.hfsplus -J) is refused for writing.
+- A file's hard links are renamed and removed one name at a time; none is made, and a linked file's data is not replaced.
+- Folder hard links (Time Machine backups) are read and not changed.
 
 Names: up to 255 UTF-16 units, UTF-16, decomposed form on disk; refused: colon is stored as a slash.
 <!-- /capabilities:hfsplus -->

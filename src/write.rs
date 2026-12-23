@@ -22,7 +22,7 @@
 //! embedded in an HFS wrapper, longer than its target, marks free a block a
 //! special file or the volume's own areas use, or has a B-tree this writer
 //! will not edit. A journaled volume is refused when its journal needs
-//! replaying, is on another device, is still to be initialised, is in the old
+//! replaying, is on another device, is in the old
 //! header format, or is damaged. A journal that macOS would ignore (the
 //! volume was last mounted by a non-journaling implementation) and that is not
 //! empty is reset by the first operation, before `'HFSJ'` is written.
@@ -53,8 +53,9 @@
 //! as the transaction made it (our reader and macOS replay it); the journal is
 //! empty again when the commit returns, and stays so after `close`. A
 //! transaction the journal cannot hold is `NoSpace { "journal too small" }`
-//! before any write. A journal with `JIB_NEED_INIT` set is refused (macOS
-//! creates it at its next mount), not initialised here.
+//! before any write. A journal with `JIB_NEED_INIT` set (formatted, never
+//! mounted by a Mac) gets its empty header with the first operation, and the
+//! flag is cleared after it.
 //!
 //! # Rename, remove, overwrite
 //!
@@ -66,6 +67,9 @@
 //! anything is written) the root, anything in a private folder, hard links and
 //! locked files; `overwrite` also refuses compressed files, and a folder moved
 //! into itself or a descendant is refused.
+
+#[path = "write_links.rs"]
+mod write_links;
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -212,7 +216,7 @@ const FAILED_REASON: &str = "a write to this volume failed; open it again (run F
 /// Why a locked file cannot be changed.
 const LOCKED_REASON: &str = "the file is locked";
 /// Why a hard link cannot be changed.
-const LINK_REASON: &str = "hard links are not changed by Disk Atlas";
+const LINK_REASON: &str = "this file has several names (hard links): rename or remove one by its name; its data is not replaced";
 /// Why a compressed file cannot be changed.
 const COMPRESSED_REASON: &str = "the file is compressed (decmpfs): its content is not changed";
 /// Why nothing is created inside a private folder.
@@ -430,6 +434,13 @@ enum Item {
 }
 
 impl Item {
+    fn node(&self) -> NodeId {
+        NodeId(u64::from(match self {
+            Item::Folder(f) => f.id,
+            Item::File(f) => f.id,
+        }))
+    }
+
     /// The parent id and name of its own record.
     fn key(&self) -> (u32, &[u16]) {
         match self {
@@ -852,6 +863,8 @@ struct Volume {
     /// The state before the first pending creation: where a pending commit
     /// that wrote nothing puts the writers back to.
     pending_snap: Option<Snapshot>,
+    /// Link records per hard link number, counted when first needed.
+    link_census: Option<std::collections::HashMap<u32, u32>>,
 }
 
 /// Creations a batch holds before it commits.
@@ -872,6 +885,8 @@ impl Volume {
     }
 
     fn restore(&mut self, snap: Snapshot) {
+        // Counted from records the rollback may take back.
+        self.link_census = None;
         self.alloc.rollback(snap.alloc);
         self.extents.rollback(snap.extents);
         self.catalog.rollback(snap.catalog);
@@ -1622,7 +1637,16 @@ impl Volume {
             }
             Item::File(f) => {
                 if self.in_private_tree(f.key_parent)? {
-                    return Err(refuse(PRIVATE_REASON));
+                    let private = self
+                        .catalog
+                        .get(&catalog_key(ROOT_FOLDER_ID, &FILE_PRIVATE_FOLDER))?;
+                    let private = match private.as_deref().map(parse_raw) {
+                        Some(Ok(Parsed::Record(CatalogRecord::Folder(p)))) => Some(p.folder_id),
+                        _ => None,
+                    };
+                    let target =
+                        write_links::is_link_target(private, f.key_parent, &f.key_units, &f.rec);
+                    return Err(refuse(if target { LINK_REASON } else { PRIVATE_REASON }));
                 }
                 if f.key_parent == ROOT_FOLDER_ID && is_system_name(&f.key_units) {
                     return Err(refuse(SYSTEM_REASON));
@@ -1745,6 +1769,12 @@ impl Volume {
         let item = self.item(node)?;
         self.check_changeable(&item)?;
         self.check_leaving(&item)?;
+        self.move_item(item, new_parent, new_name)
+    }
+
+    /// Moves the record of `item`, already allowed to leave its folder, to
+    /// `new_name` in `new_parent`.
+    fn move_item(&mut self, item: Item, new_parent: NodeId, new_name: &str) -> Result<()> {
         let dest = self.folder(new_parent)?;
         if self.in_private(&dest)? {
             return Err(refuse(PRIVATE_REASON));
@@ -1753,7 +1783,7 @@ impl Volume {
             return Err(refuse(reason));
         }
         let new_units = self.encode_name(dest.id, new_name)?;
-        let id = cnid(node)?;
+        let id = cnid(item.node())?;
         let (old_parent, old_units) = {
             let (parent, units) = item.key();
             (parent, units.to_vec())
@@ -1843,7 +1873,12 @@ impl Volume {
         let item = self.item(node)?;
         self.check_changeable(&item)?;
         self.check_leaving(&item)?;
-        let id = cnid(node)?;
+        self.remove_item(item)
+    }
+
+    /// Takes `item`, already allowed to go, out of the volume.
+    fn remove_item(&mut self, item: Item) -> Result<()> {
+        let id = cnid(item.node())?;
         let (parent_id, key_units) = {
             let (parent, units) = item.key();
             (parent, units.to_vec())
@@ -2268,6 +2303,7 @@ pub fn mount_writable_with(
         touched: false,
         pending: 0,
         pending_snap: None,
+        link_census: None,
     };
     Ok(HfsPlusWrite {
         volume: Mutex::new(volume),
@@ -2465,32 +2501,43 @@ impl FileSystemWrite for HfsPlusWrite {
                         leaves.map_or(Allowed::Yes, no),
                     )
                 };
-                WriteSupport {
+                let mut support = WriteSupport {
                     create,
                     rename: change.clone(),
                     remove: change,
                     overwrite: no("folders have no data to overwrite"),
                     ..WriteSupport::all()
+                };
+                // Asked of the top folder: whether this volume's files may have
+                // several names, so a caller goes by name.
+                if root && reader.links.file_folder().is_some() {
+                    support.links = Allowed::Yes;
                 }
+                support
             }
             (_, Some(CatalogRecord::File(f))) => {
-                let thread_parent = reader
-                    .catalog
-                    .thread(id)
-                    .ok()
-                    .flatten()
-                    .map(|t| t.parent_id);
-                let system = reader
-                    .catalog
-                    .thread(id)
-                    .ok()
-                    .flatten()
+                let thread = reader.catalog.thread(id).ok().flatten();
+                let thread_parent = thread.as_ref().map(|t| t.parent_id);
+                let system = thread
+                    .as_ref()
                     .is_some_and(|t| t.parent_id == ROOT_FOLDER_ID && is_system_name(&t.name));
+                // The node every name of a linked file shows: it is renamed and
+                // removed one name at a time, by `rename_name` and `remove_name`.
+                let linked = thread.as_ref().is_some_and(|t| {
+                    write_links::is_link_target(
+                        reader.links.file_folder(),
+                        t.parent_id,
+                        &t.name,
+                        &f,
+                    )
+                });
+                // A linked file's names are in folders this node does not say.
                 let leaves = thread_parent
+                    .filter(|_| !linked)
                     .and_then(folder_bsd)
                     .as_ref()
                     .and_then(folder_removes_reason);
-                let reason = if thread_parent.is_none_or(private_from) {
+                let reason = if !linked && thread_parent.is_none_or(private_from) {
                     Some(PRIVATE_REASON)
                 } else if system {
                     Some(SYSTEM_REASON)
@@ -2510,17 +2557,22 @@ impl FileSystemWrite for HfsPlusWrite {
                             .flatten()
                             .is_some()
                     });
-                WriteSupport {
+                let mut support = WriteSupport {
                     create: no("only folders can hold items"),
                     rename: change(),
                     remove: change(),
                     overwrite: match reason {
                         Some(r) => no(r),
+                        None if linked => no(LINK_REASON),
                         None if compressed => no(COMPRESSED_REASON),
                         None => Allowed::Yes,
                     },
                     ..WriteSupport::all()
+                };
+                if linked {
+                    support.links = Allowed::Yes;
                 }
+                support
             }
             _ => WriteSupport::none("the item is not a file or a folder of this volume"),
         }
@@ -2592,6 +2644,32 @@ impl FileSystemWrite for HfsPlusWrite {
     fn remove(&self, node: NodeId) -> Result<()> {
         let mut volume = self.lock();
         volume.transact(&self.reader, &self.source, |v| v.do_remove(node))
+    }
+
+    fn remove_name(&self, parent: NodeId, name: &str) -> Result<()> {
+        let mut volume = self.lock();
+        volume.transact(&self.reader, &self.source, |v| {
+            v.do_remove_name(parent, name)
+        })
+    }
+
+    fn rename_name(
+        &self,
+        parent: NodeId,
+        name: &str,
+        new_parent: NodeId,
+        new_name: &str,
+    ) -> Result<()> {
+        let mut volume = self.lock();
+        if volume.failed {
+            return Err(refuse(FAILED_REASON));
+        }
+        if volume.rename_name_is_noop(parent, name, new_parent, new_name)? {
+            return Ok(());
+        }
+        volume.transact(&self.reader, &self.source, |v| {
+            v.do_rename_name(parent, name, new_parent, new_name)
+        })
     }
 
     fn check_name(&self, parent: NodeId, name: &str) -> Result<()> {
@@ -2696,6 +2774,20 @@ impl FileSystemWrite for Batch<'_> {
 
     fn remove(&self, node: NodeId) -> Result<()> {
         self.inner.remove(node)
+    }
+
+    fn remove_name(&self, parent: NodeId, name: &str) -> Result<()> {
+        self.inner.remove_name(parent, name)
+    }
+
+    fn rename_name(
+        &self,
+        parent: NodeId,
+        name: &str,
+        new_parent: NodeId,
+        new_name: &str,
+    ) -> Result<()> {
+        self.inner.rename_name(parent, name, new_parent, new_name)
     }
 
     fn check_name(&self, parent: NodeId, name: &str) -> Result<()> {
