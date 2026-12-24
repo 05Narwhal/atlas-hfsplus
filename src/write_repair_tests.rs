@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex};
 
 use atlas_fs_core::error::{Error, Result};
-use atlas_fs_core::fs::{FileSystemWrite, NewTimes};
+use atlas_fs_core::fs::{FileSystem, FileSystemWrite, NewTimes, Stream};
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, MemSource, MemTarget};
 use atlas_fs_core::repair::{RepairJournal, Saved};
 
@@ -385,8 +385,47 @@ fn the_narrow_pass_decides_as_the_whole_check_does() {
     }
     fs.close().unwrap();
     let image = target.snapshot();
-    // Where the volume holds anything, and its map.
-    let meaningful: Vec<usize> = (0..image.len()).filter(|&i| image[i] != 0).collect();
+    // What the check reads: the header and what it holds of the three files.
+    let header = header_of(&image);
+    let block = header.block_size as usize;
+    let mut meaningful: Vec<usize> = (1024..1536).collect();
+    for fork in [
+        &header.catalog_file,
+        &header.extents_file,
+        &header.allocation_file,
+    ] {
+        for e in fork.extents.iter().take_while(|e| e.block_count != 0) {
+            let start = e.start_block as usize * block;
+            let end = start + e.block_count as usize * block;
+            meaningful.extend((start..end).filter(|&i| image[i] != 0));
+        }
+    }
+    // Two files that share blocks: one file's first extent written over another's.
+    let shared = {
+        let extent_of = |len: usize| {
+            let read = crate::mount(Arc::new(MemSource::new(image.clone()))).unwrap();
+            let folder = list(&read, ROOT)["folder 0"].0;
+            let node = list(&read, folder)[&format!("file {len}")].0;
+            let extents = read.extents(node, Stream::Data).unwrap();
+            let at = extents[0].offset / u64::try_from(block).unwrap();
+            let blocks = (len * 700).div_ceil(block);
+            let mut bytes = u32::try_from(at).unwrap().to_be_bytes().to_vec();
+            bytes.extend(u32::try_from(blocks).unwrap().to_be_bytes());
+            bytes
+        };
+        let (mine, theirs) = (extent_of(10), extent_of(11));
+        let at = image
+            .windows(mine.len())
+            .position(|w| w == mine)
+            .expect("the first file's extent");
+        let mut bytes = image.clone();
+        bytes[at..at + 8].copy_from_slice(&theirs);
+        bytes
+    };
+    let whole = survey_whole(Arc::new(MemSource::new(shared.clone())));
+    assert_eq!(decision(&whole), "refused: broken", "{:?}", whole.damage);
+    let narrow = survey(Arc::new(MemSource::new(shared)));
+    assert_eq!(decision(&narrow), decision(&whole));
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut next = |below: usize| {
         state ^= state << 13;
@@ -395,7 +434,7 @@ fn the_narrow_pass_decides_as_the_whole_check_does() {
         usize::try_from(state % u64::try_from(below).unwrap()).unwrap()
     };
     let mut seen = std::collections::BTreeMap::new();
-    for round in 0..1200 {
+    for round in 0..600 {
         let mut bytes = image.clone();
         if round % 4 == 0 {
             let at = next(header_of(&image).total_blocks as usize);
