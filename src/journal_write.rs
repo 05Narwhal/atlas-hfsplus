@@ -221,11 +221,15 @@ pub(crate) struct JournalWriter {
 
 impl JournalWriter {
     /// Opens the journal of `vh`'s volume (which starts at byte 0 of
-    /// `source`) for writing, or says with [`Error::ReadOnly`] why it cannot
+    /// `source`, and whose replay the reader's mount left as `replay`) for writing, or says with [`Error::ReadOnly`] why it cannot
     /// be written: no journal info block, a journal that is to be
     /// initialised, on another device, damaged, in an old format, one that
     /// needs replaying. Reads only.
-    pub(crate) fn open(source: &Arc<dyn BlockSource>, vh: &VolumeHeader) -> Result<Self> {
+    pub(crate) fn open(
+        source: &Arc<dyn BlockSource>,
+        vh: &VolumeHeader,
+        replay: &JournalState,
+    ) -> Result<Self> {
         if vh.journal_info_block == 0 {
             return Err(refuse(
                 "the volume is marked journaled but names no journal info block: run First Aid",
@@ -264,8 +268,7 @@ impl JournalWriter {
         let writer = Self::open_region(source, offset, size, live)?;
         // What the reader's replay makes of it: anything but an empty journal
         // is not written (design 3.3).
-        let opened = crate::journal::open(Arc::clone(source), 0, vh)?;
-        match opened.state {
+        match replay {
             JournalState::Clean => {}
             JournalState::NotReplayed { reason } => {
                 return Err(refuse(format!("{REPLAY_REASON} ({reason})")));

@@ -81,9 +81,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{
-    AllocationMap, Allowed, DirStream, Extent, FileSystem, FileSystemWrite, Metadata, NewTimes,
-    NodeId, NodeKind, Owner, ScanEntry, ScanSummary, Stream, Timestamp, VolumeIdentity, VolumeInfo,
-    WriteSupport, XattrInfo,
+    AllocationMap, Allowed, DirStream, Extent, FileSystem, FileSystemWrite, HealthFlag, Metadata,
+    NewTimes, NodeId, NodeKind, Owner, ScanEntry, ScanSummary, Stream, Timestamp, VolumeHealth,
+    VolumeIdentity, VolumeInfo, VolumeUuid, WriteSupport, XattrInfo,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, WritableSlice};
 use atlas_fs_core::repair::RepairJournal;
@@ -106,9 +106,11 @@ use crate::journal_write::{JournalWriter, Recorder};
 use crate::links::{DIR_PRIVATE_FOLDER, FILE_PRIVATE_FOLDER, link_of};
 use crate::unicode::{NameCompare, compose, decompose};
 use crate::volume_header::{
-    JOURNALED_MOUNT_VERSION, VOLUME_HEADER_LEN, VOLUME_HEADER_OFFSET, VolumeHeader, locate,
+    JOURNALED_MOUNT_VERSION, Located, VOLUME_HEADER_LEN, VOLUME_HEADER_OFFSET, VolumeHeader, locate,
 };
 use crate::{CATALOG_FILE_ID, EXTENTS_FILE_ID, HfsPlus, cnid, mount};
+use atlas_fs_core::capability::Capabilities;
+use atlas_fs_core::fs::JournalState;
 
 /// `kHFSVolumeHardwareLockBit`.
 pub const ATTR_HARDWARE_LOCK: u32 = 1 << 7;
@@ -305,6 +307,15 @@ fn is_system_name(units: &[u16]) -> bool {
         NameCompare::CaseFolding.compare(units, &s) == Ordering::Equal
     })
 }
+
+const WRAPPED: &str = "the volume is embedded in an HFS wrapper: writing to it is not supported";
+const HARDWARE_LOCKED: &str = "the volume is locked by hardware";
+const SOFTWARE_LOCKED: &str = "the volume is locked by software";
+const NOT_UNMOUNTED: &str = "not cleanly unmounted: run First Aid";
+const IDS_REUSED: &str =
+    "the volume reuses catalog node ids (bit 12): writing to it is not supported";
+const IDS_USED_UP: &str =
+    "the volume has almost used every catalog node id: writing to it is not supported";
 
 fn refuse(reason: impl Into<Cow<'static, str>>) -> Error {
     Error::ReadOnly {
@@ -2069,6 +2080,115 @@ const _: () = {
     assert_send_sync::<HfsPlusWrite>();
 };
 
+/// What the write mount needs from the volume's header once it has passed every check.
+struct Gate {
+    vh: VolumeHeader,
+    raw: [u8; VOLUME_HEADER_LEN],
+    journal: Option<JournalWriter>,
+    /// Bytes of the volume.
+    area_len: u64,
+    /// Where the alternate volume header is.
+    alt_offset: u64,
+}
+
+/// The checks of the volume's header and journal that decide whether it may be written.
+/// The write mount stops at the first refusal and [`health_of`] reports it. `replay` is what
+/// the reader's mount made of the journal. Reads only.
+fn write_gate(
+    source: &Arc<dyn BlockSource>,
+    located: &Located,
+    replay: &JournalState,
+) -> Result<Gate> {
+    if located.wrapped || located.offset != 0 {
+        return Err(refuse(WRAPPED));
+    }
+    let mut raw = [0u8; VOLUME_HEADER_LEN];
+    source.read_at(VOLUME_HEADER_OFFSET, &mut raw)?;
+    let vh = VolumeHeader::parse(&raw).map_err(|_| {
+        refuse("the volume header is damaged (only its alternate copy is valid): run First Aid")
+    })?;
+    let attrs = vh.attributes;
+    if attrs & ATTR_HARDWARE_LOCK != 0 {
+        return Err(refuse(HARDWARE_LOCKED));
+    }
+    if attrs & ATTR_SOFTWARE_LOCK != 0 {
+        return Err(refuse(SOFTWARE_LOCKED));
+    }
+    // A journaled volume's journal must be one this writer can use: empty
+    // (or stale, and then reset by the first operation), in this volume,
+    // whole. The journal says what the volume's state is: bit 8 clear on a
+    // journaled volume whose journal is empty is only an interrupted mount.
+    let journal = if attrs & ATTR_JOURNALED != 0 {
+        Some(JournalWriter::open(source, &vh, replay)?)
+    } else {
+        None
+    };
+    let journal_is_current = journal.as_ref().is_some_and(JournalWriter::is_live);
+    if attrs & ATTR_CLEAN == 0 && !journal_is_current {
+        return Err(refuse(NOT_UNMOUNTED));
+    }
+    if attrs & ATTR_INCONSISTENT != 0 {
+        return Err(refuse(
+            "the volume is marked inconsistent (bit 11): run First Aid",
+        ));
+    }
+    if attrs & ATTR_IDS_REUSED != 0 {
+        return Err(refuse(IDS_REUSED));
+    }
+    if vh.next_catalog_id.checked_add(ID_MARGIN).is_none() {
+        return Err(refuse(IDS_USED_UP));
+    }
+    let area_len = vh
+        .volume_bytes()
+        .ok_or_else(|| refuse("the volume's size overflows"))?;
+    if area_len > source.len() {
+        return Err(refuse(
+            "the device or image is shorter than the volume's block count says",
+        ));
+    }
+    let alt_offset = source
+        .len()
+        .checked_sub(1024)
+        .filter(|&a| a >= VOLUME_HEADER_OFFSET.saturating_add(512))
+        .ok_or_else(|| refuse("the device or image has no room for the alternate volume header"))?;
+    Ok(Gate {
+        vh,
+        raw,
+        journal,
+        area_len,
+        alt_offset,
+    })
+}
+
+/// What a write mount would say about the volume, from the checks of its header and journal
+/// ([`write_gate`]); a check that cannot be made leaves the verdict unknown. The write mount
+/// also reads the allocation bitmap and opens the B-trees for editing: what only those find
+/// (damage, or a tree this writer cannot edit) is left to it.
+pub(crate) fn health_of(
+    source: &Arc<dyn BlockSource>,
+    located: &Located,
+    replay: &JournalState,
+) -> VolumeHealth {
+    match write_gate(source, located, replay) {
+        Ok(_) => VolumeHealth::clean(),
+        Err(Error::ReadOnly { reason }) => VolumeHealth::refused(flag_of(&reason)),
+        Err(_) => VolumeHealth::unknown(),
+    }
+}
+
+/// What a refusal's words mean as a health flag.
+fn flag_of(reason: &str) -> HealthFlag {
+    match reason {
+        NOT_UNMOUNTED => HealthFlag::Dirty,
+        WRAPPED | HARDWARE_LOCKED | SOFTWARE_LOCKED | IDS_REUSED | IDS_USED_UP => {
+            HealthFlag::ReadOnlyFeature
+        }
+        r if r.starts_with(crate::journal_write::REPLAY_REASON) => HealthFlag::UnreplayedJournal,
+        r if r.ends_with("not supported") => HealthFlag::ReadOnlyFeature,
+        _ => HealthFlag::ErrorsRecorded,
+    }
+}
+
 /// Mounts the HFS+ or HFSX volume in `target` for writing. See
 /// [`mount_writable_with`].
 pub fn mount_writable(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Result<HfsPlusWrite> {
@@ -2090,51 +2210,13 @@ pub fn mount_writable_with(
     let source: Arc<dyn BlockSource> = target.clone();
     let reader = mount(Arc::clone(&source))?;
     let located = locate(&*source)?;
-    if located.wrapped || located.offset != 0 {
-        return Err(refuse(
-            "the volume is embedded in an HFS wrapper: writing to it is not supported",
-        ));
-    }
-    let mut raw = [0u8; VOLUME_HEADER_LEN];
-    source.read_at(VOLUME_HEADER_OFFSET, &mut raw)?;
-    let vh = VolumeHeader::parse(&raw).map_err(|_| {
-        refuse("the volume header is damaged (only its alternate copy is valid): run First Aid")
-    })?;
-    let attrs = vh.attributes;
-    if attrs & ATTR_HARDWARE_LOCK != 0 {
-        return Err(refuse("the volume is locked by hardware"));
-    }
-    if attrs & ATTR_SOFTWARE_LOCK != 0 {
-        return Err(refuse("the volume is locked by software"));
-    }
-    // A journaled volume's journal must be one this writer can use: empty
-    // (or stale, and then reset by the first operation), in this volume,
-    // whole. The journal says what the volume's state is: bit 8 clear on a
-    // journaled volume whose journal is empty is only an interrupted mount.
-    let journal = if attrs & ATTR_JOURNALED != 0 {
-        Some(JournalWriter::open(&source, &vh)?)
-    } else {
-        None
-    };
-    let journal_is_current = journal.as_ref().is_some_and(JournalWriter::is_live);
-    if attrs & ATTR_CLEAN == 0 && !journal_is_current {
-        return Err(refuse("not cleanly unmounted: run First Aid"));
-    }
-    if attrs & ATTR_INCONSISTENT != 0 {
-        return Err(refuse(
-            "the volume is marked inconsistent (bit 11): run First Aid",
-        ));
-    }
-    if attrs & ATTR_IDS_REUSED != 0 {
-        return Err(refuse(
-            "the volume reuses catalog node ids (bit 12): writing to it is not supported",
-        ));
-    }
-    if vh.next_catalog_id.checked_add(ID_MARGIN).is_none() {
-        return Err(refuse(
-            "the volume has almost used every catalog node id: writing to it is not supported",
-        ));
-    }
+    let Gate {
+        vh,
+        raw,
+        journal,
+        area_len,
+        alt_offset,
+    } = write_gate(&source, &located, &reader.journal)?;
 
     let geometry = Geometry {
         block_size: vh.block_size,
@@ -2142,18 +2224,6 @@ pub fn mount_writable_with(
     };
     let bs = u64::from(geometry.block_size);
     let volume_len = target.len();
-    let area_len = vh
-        .volume_bytes()
-        .ok_or_else(|| refuse("the volume's size overflows"))?;
-    if area_len > volume_len {
-        return Err(refuse(
-            "the device or image is shorter than the volume's block count says",
-        ));
-    }
-    let alt_offset = volume_len
-        .checked_sub(1024)
-        .filter(|&a| a >= VOLUME_HEADER_OFFSET.saturating_add(512))
-        .ok_or_else(|| refuse("the device or image has no room for the alternate volume header"))?;
 
     // The special files' blocks, and the blocks the volume's own areas touch.
     let alloc_map = fork_map(
@@ -2416,6 +2486,33 @@ impl FileSystem for HfsPlusWrite {
 
     fn root(&self) -> NodeId {
         self.read().root()
+    }
+
+    fn capabilities(&self) -> Option<&'static Capabilities> {
+        self.read().capabilities()
+    }
+
+    fn volume_uuid(&self) -> Option<VolumeUuid> {
+        self.read().volume_uuid()
+    }
+
+    fn link_count(&self, node: NodeId) -> Result<Option<u32>> {
+        self.read().link_count(node)
+    }
+
+    /// The mount passed every check. After a write failed the volume is left marked as not
+    /// cleanly unmounted.
+    fn health(&self) -> VolumeHealth {
+        let failed = match self.volume.try_lock() {
+            Ok(volume) => volume.failed,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().failed,
+            Err(std::sync::TryLockError::WouldBlock) => false,
+        };
+        if failed {
+            VolumeHealth::refused(HealthFlag::Dirty)
+        } else {
+            VolumeHealth::clean()
+        }
     }
 
     fn metadata(&self, node: NodeId) -> Result<Metadata> {

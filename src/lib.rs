@@ -71,12 +71,15 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use atlas_fs_core::capability::Capabilities;
 use atlas_fs_core::error::{self, Error, Result};
 use atlas_fs_core::fs::{
     AllocationMap, DirStream, EntryFlags, Extent, FileSystem, FinderCodes, Metadata, NodeId,
-    NodeKind, Owner, ScanEntry, ScanSummary, Stream, VolumeIdentity, VolumeInfo, XattrInfo,
+    NodeKind, Owner, ScanEntry, ScanSummary, Stream, VolumeHealth, VolumeIdentity, VolumeInfo,
+    VolumeUuid, XattrInfo,
 };
 use atlas_fs_core::io::block::{BlockSource, Slice};
+use md5::{Digest, Md5};
 
 use allocation::ALLOCATION_FILE_ID;
 use attributes::{Attributes, Xattr};
@@ -162,6 +165,10 @@ pub struct HfsPlus {
     volume_offset: u64,
     /// From the header as replayed.
     identity: VolumeIdentity,
+    /// The volume's own number (`finderInfo[6]` and `[7]`), from the header as replayed.
+    volume_id: u64,
+    /// What a write mount would say about the volume as it is on disk.
+    health: VolumeHealth,
 }
 
 // `FileSystem` requires it; this names the failure here if a field breaks it.
@@ -183,7 +190,9 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<HfsPlus> {
     // numbers count from the partition's start), so it goes under the
     // volume slice. The header is read again through it: a replayed
     // journal usually carries a newer one.
-    let opened = journal::open(source, located.offset, &raw_header)?;
+    let opened = journal::open(Arc::clone(&source), located.offset, &raw_header)?;
+    // Judged on the disk as it is, which is what a write mount sees.
+    let health = write::health_of(&source, &located, &opened.state);
     let volume = volume_in(opened.device, &located)?;
     let header = read_header(&*volume)?;
     let geometry = Geometry {
@@ -243,6 +252,11 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<HfsPlus> {
         allocation_file: header.allocation_file,
         volume_offset: located.offset,
         identity: identity_of(&header),
+        volume_id: {
+            let [.., high, low] = header.finder_info;
+            u64::from(high) << 32 | u64::from(low)
+        },
+        health,
     })
 }
 
@@ -270,6 +284,27 @@ fn identity_of(header: &VolumeHeader) -> VolumeIdentity {
             header.folder_count,
         ]),
     }
+}
+
+/// The namespace macOS hashes with the volume's number to make its UUID.
+const UUID_NAMESPACE: [u8; 16] = [
+    0xB3, 0xE2, 0x0F, 0x39, 0xF2, 0x92, 0x11, 0xD6, 0x97, 0xA4, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC,
+];
+
+/// The UUID macOS shows for a volume whose number is `id`: an MD5 name-based (version 3) UUID
+/// of the number, big-endian. `None` for a volume with no number.
+fn uuid_of(id: u64) -> Option<VolumeUuid> {
+    if id == 0 {
+        return None;
+    }
+    let mut hash = Md5::new();
+    hash.update(UUID_NAMESPACE);
+    hash.update(id.to_be_bytes());
+    let mut uuid: [u8; 16] = hash.finalize().into();
+    let [.., ref mut version, _, ref mut variant, _, _, _, _, _, _, _] = uuid;
+    *version = *version & 0x0F | 0x30;
+    *variant = *variant & 0x3F | 0x80;
+    Some(VolumeUuid::Uuid(uuid))
 }
 
 /// True when a listing of `parent` leaves out its child `id`
@@ -497,6 +532,40 @@ impl FileSystem for HfsPlus {
 
     fn root(&self) -> NodeId {
         NodeId(u64::from(ROOT_FOLDER_ID))
+    }
+
+    fn capabilities(&self) -> Option<&'static Capabilities> {
+        CAPABILITIES.first()
+    }
+
+    fn volume_uuid(&self) -> Option<VolumeUuid> {
+        uuid_of(self.volume_id)
+    }
+
+    /// The names of a file: the count its target file keeps when it is reached through hard
+    /// links, else one. A folder's links are not counted.
+    fn link_count(&self, node: NodeId) -> Result<Option<u32>> {
+        let CatalogRecord::File(file) = (match self.shown(node)? {
+            Shown::Record(record) => record,
+            Shown::UnresolvedLink(_) => return Ok(None),
+        }) else {
+            return Ok(Some(1));
+        };
+        let thread_parent = self
+            .catalog
+            .record_with_thread(file.file_id)?
+            .map(|(thread, _)| thread.parent_id);
+        Ok(Some(
+            if thread_parent.is_some() && thread_parent == self.links.file_folder() {
+                file.bsd.special.max(1)
+            } else {
+                1
+            },
+        ))
+    }
+
+    fn health(&self) -> VolumeHealth {
+        self.health.clone()
     }
 
     fn metadata(&self, node: NodeId) -> Result<Metadata> {
@@ -2999,3 +3068,16 @@ mod tests {
 
 mod capabilities;
 pub use capabilities::CAPABILITIES;
+
+#[cfg(test)]
+mod y5_n6_tests {
+    use super::*;
+
+    /// `blkid` (util-linux) reads this UUID from an HFS+ volume whose number is this one.
+    #[test]
+    fn the_volume_uuid_is_the_one_other_systems_show() {
+        let uuid = uuid_of(0x0123_4567_89AB_CDEF).unwrap();
+        assert_eq!(uuid.to_string(), "de53349f-21ad-3c08-9044-ae10cd9587d3");
+        assert_eq!(uuid_of(0), None);
+    }
+}

@@ -51,6 +51,8 @@ fn a_linked_file_is_renamed_and_removed_one_name_at_a_time() {
         let node = fs.lookup(ROOT, "a").unwrap().unwrap();
         assert_eq!(fs.lookup(ROOT, "c").unwrap(), Some(node));
         assert_eq!(fs.lookup(dir_d, "b").unwrap(), Some(node));
+        assert_eq!(fs.link_count(node).unwrap(), Some(3), "chained {chained}");
+        assert_eq!(fs.link_count(dir_d).unwrap(), Some(1));
         let support = fs.write_support(node);
         assert!(support.rename.is_yes() && support.remove.is_yes() && support.links.is_yes());
         assert!(!support.overwrite.is_yes());
@@ -68,6 +70,7 @@ fn a_linked_file_is_renamed_and_removed_one_name_at_a_time() {
         let count = |image: &[u8]| field(&record(image, private, &units("iNode7")), 44);
         let before = header_of(&target.snapshot()).file_count;
         fs.remove_name(dir_d, "b").unwrap();
+        assert_eq!(fs.link_count(node).unwrap(), Some(2));
         fs.close().unwrap();
         let image = target.snapshot();
         assert_clean(&image);

@@ -17,6 +17,8 @@ authors = ["Julian A. Loy"]
 test-util = []
 
 [dependencies]
+# The volume UUID macOS shows is an MD5 of the volume's number (RustCrypto, MIT/Apache-2.0).
+md-5 = "0.10"
 atlas-fs-core = { version = "26.1.1-a", path = "../atlas-fs-core" }
 # LZFSE and LZVN decmpfs chunks (LZVN is decoded as an LZFSE `bvxn` block).
 lzfse_rust = "0.2"
