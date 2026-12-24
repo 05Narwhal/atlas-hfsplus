@@ -12,7 +12,7 @@ use atlas_fs_core::fs::{FileSystemWrite, NewTimes};
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, MemSource, MemTarget};
 use atlas_fs_core::repair::{RepairJournal, Saved};
 
-use crate::check::{check, survey};
+use crate::check::{Survey, check, survey, survey_whole};
 use crate::test_blank::{Blank, BlankJournal, blank, get32, put32};
 use crate::write::{HfsPlusWrite, mount_writable};
 use crate::write_tests::{
@@ -354,6 +354,66 @@ fn a_cut_during_the_repair_never_frees_a_block_a_file_holds() {
         );
         assert!(header_of(&cut).file_count == 1, "cut {i}");
     }
+}
+
+/// What the writer does with a survey (`write_repair::plan`).
+fn decision(s: &Survey) -> String {
+    let under_marked = !s.faults.missing.is_empty();
+    if s.broken {
+        "refused: broken".to_owned()
+    } else if s.faults.missing_cut_short || (under_marked && s.damage.is_some()) {
+        "refused: under-marked".to_owned()
+    } else if s.faults.is_empty() || s.damage.is_some() {
+        "written as before".to_owned()
+    } else {
+        format!("repair {:?}", s.faults)
+    }
+}
+
+/// Y5 N5d: the narrow pass a writer makes first decides as the whole check
+/// does, on thousands of damaged volumes.
+#[test]
+fn the_narrow_pass_decides_as_the_whole_check_does() {
+    let empty = blank(&Blank::default());
+    let target = Arc::new(MemTarget::new(empty));
+    let fs = mount_writable(target.clone(), opts()).unwrap();
+    for d in 0..3 {
+        let folder = dir(&fs, ROOT, &format!("folder {d}"));
+        for i in 0..20 {
+            file(&fs, folder, &format!("file {i}"), &bytes_of(i * 700, 9));
+        }
+    }
+    fs.close().unwrap();
+    let image = target.snapshot();
+    // Where the volume holds anything, and its map.
+    let meaningful: Vec<usize> = (0..image.len()).filter(|&i| image[i] != 0).collect();
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % u64::try_from(below).unwrap()).unwrap()
+    };
+    let mut seen = std::collections::BTreeMap::new();
+    for round in 0..1200 {
+        let mut bytes = image.clone();
+        if round % 4 == 0 {
+            let at = next(header_of(&image).total_blocks as usize);
+            flip(&mut bytes, &[at], next(2) == 0);
+        }
+        for _ in 0..next(3) {
+            let at = meaningful[next(meaningful.len())];
+            bytes[at] ^= 1 << next(8);
+        }
+        let narrow = survey(Arc::new(MemSource::new(bytes.clone())));
+        let whole = survey_whole(Arc::new(MemSource::new(bytes)));
+        let want = decision(&whole);
+        assert_eq!(decision(&narrow), want, "round {round}: {:?}", whole.damage);
+        let kind = want.split(' ').next().unwrap().to_owned();
+        *seen.entry(kind).or_insert(0) += 1;
+    }
+    // Every way was taken.
+    assert_eq!(seen.len(), 3, "{seen:?}");
 }
 
 /// Writes the faulty, cut and repaired volumes to `ATLAS_REPAIR_OUT` for `fsck.hfsplus`.

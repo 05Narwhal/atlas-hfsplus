@@ -20,6 +20,7 @@
 //! This is the HFS+ twin of `atlas_hfs::check`.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
 use std::sync::Arc;
 
 use atlas_fs_core::error::{Corruption, Error, Location, Result};
@@ -99,6 +100,23 @@ pub(crate) struct Survey {
 
 /// [`check`], sorted into what a repair may fix and what it may not.
 pub(crate) fn survey(source: Arc<dyn BlockSource>) -> Survey {
+    // What a writer does on a sound volume turns on two things only: whether it
+    // may be written at all, and whether the space map agrees with the files. A
+    // pass over just those answers for nearly every volume; the whole check,
+    // several times slower, is for one where the pass found something.
+    let quick = look(Arc::clone(&source), true);
+    if !quick.broken && matches!(&quick.space, Some((_, faults)) if faults.is_empty()) {
+        return Survey {
+            faults: SpaceFaults::default(),
+            damage: None,
+            broken: false,
+        };
+    }
+    survey_whole(source)
+}
+
+/// [`survey`] by the whole check.
+pub(crate) fn survey_whole(source: Arc<dyn BlockSource>) -> Survey {
     let mut report = check(source);
     let broken = report.broken;
     match report.space.take() {
@@ -180,8 +198,15 @@ impl std::fmt::Display for CheckReport {
 /// `source` is an `Arc` rather than a plain reference because the B-tree
 /// readers hold their source.
 pub fn check(source: Arc<dyn BlockSource>) -> CheckReport {
+    look(source, false)
+}
+
+/// [`check`], or with `space_only` what the space map and the writability turn
+/// on: the trees, every fork's blocks and the bitmap. Its problems are not a
+/// report then.
+fn look(source: Arc<dyn BlockSource>, space_only: bool) -> CheckReport {
     let mut report = CheckReport::default();
-    if let Err(e) = run(&source, &mut report) {
+    if let Err(e) = run(&source, &mut report, space_only) {
         report.add(format!("the check stopped on an error: {e}"));
     }
     report
@@ -237,6 +262,15 @@ impl Bits {
         }
     }
 
+    /// The 64 bits from `block`, a multiple of 64; block `block` is bit 0.
+    fn word(&self, block: u32) -> u64 {
+        usize::try_from(block >> 6)
+            .ok()
+            .and_then(|w| self.0.get(w))
+            .copied()
+            .unwrap_or(0)
+    }
+
     fn get(&self, block: u32) -> bool {
         let word = usize::try_from(block >> 6).unwrap_or(usize::MAX);
         self.0
@@ -245,7 +279,7 @@ impl Bits {
     }
 }
 
-fn run(source: &Arc<dyn BlockSource>, report: &mut CheckReport) -> Result<()> {
+fn run(source: &Arc<dyn BlockSource>, report: &mut CheckReport, space_only: bool) -> Result<()> {
     let located = match locate(&**source) {
         Ok(located) => located,
         Err(e) => {
@@ -360,14 +394,14 @@ fn run(source: &Arc<dyn BlockSource>, report: &mut CheckReport) -> Result<()> {
 
     let mut forks = Forks::new(geometry);
     forks.add_map(
-        "extents overflow file",
+        &"extents overflow file",
         EXTENTS_FILE_ID,
         ForkType::Data,
         &xt_map,
         report,
     );
     forks.add_map(
-        "catalog file",
+        &"catalog file",
         CATALOG_FILE_ID,
         ForkType::Data,
         &ct_map,
@@ -391,7 +425,7 @@ fn run(source: &Arc<dyn BlockSource>, report: &mut CheckReport) -> Result<()> {
     );
     if let Some(map) = &alloc_map {
         forks.add_map(
-            "allocation file",
+            &"allocation file",
             crate::allocation::ALLOCATION_FILE_ID,
             ForkType::Data,
             map,
@@ -408,7 +442,7 @@ fn run(source: &Arc<dyn BlockSource>, report: &mut CheckReport) -> Result<()> {
         )
     {
         forks.add_map(
-            "attributes file",
+            &"attributes file",
             ATTRIBUTES_FILE_ID,
             ForkType::Data,
             &map,
@@ -426,7 +460,7 @@ fn run(source: &Arc<dyn BlockSource>, report: &mut CheckReport) -> Result<()> {
     if (vh.startup_file.total_blocks != 0 || vh.startup_file.logical_size != 0)
         && let Some(map) = special(report, "startup file", 7, &vh.startup_file)
     {
-        forks.add_map("startup file", 7, ForkType::Data, &map, report);
+        forks.add_map(&"startup file", 7, ForkType::Data, &map, report);
     }
     check_journal(&*volume, &vh, &mut forks, report);
 
@@ -442,7 +476,9 @@ fn run(source: &Arc<dyn BlockSource>, report: &mut CheckReport) -> Result<()> {
             report.broken = true;
         }
     }
-    if catalog_ok && extents_ok {
+    if space_only && catalog_ok && extents_ok {
+        claim_catalog(&catalog, &extents, geometry, &mut forks, report)?;
+    } else if catalog_ok && extents_ok {
         walk_catalog(
             &catalog,
             &extents,
@@ -535,7 +571,7 @@ fn check_journal(
         count: 1,
     };
     forks.journal_info_runs = vec![info_run];
-    forks.claim("journal info block", 0, &[info_run], report);
+    forks.claim(&"journal info block", 0, &[info_run], report);
     let mut info = [0u8; 52];
     let at = u64::from(vh.journal_info_block).saturating_mul(bs);
     if volume.read_at(at, &mut info).is_err() {
@@ -553,7 +589,7 @@ fn check_journal(
         ) {
             let run = Run { start, count };
             forks.journal_runs = vec![run];
-            forks.claim("journal", 0, &[run], report);
+            forks.claim(&"journal", 0, &[run], report);
         }
     }
 }
@@ -608,7 +644,7 @@ impl Forks {
     }
 
     /// Claims `runs` for `who` (`id` names the owner in a conflict message).
-    fn claim(&mut self, who: &str, id: u32, runs: &[Run], report: &mut CheckReport) {
+    fn claim(&mut self, who: &dyn Display, id: u32, runs: &[Run], report: &mut CheckReport) {
         for run in runs {
             if run.count == 0 {
                 continue;
@@ -646,7 +682,7 @@ impl Forks {
     /// needs.
     fn add_map(
         &mut self,
-        who: &str,
+        who: &dyn Display,
         id: u32,
         fork: ForkType,
         map: &ForkMap,
@@ -1035,27 +1071,101 @@ fn walk_catalog(
         ));
     }
     // The files' blocks.
-    let bs = u64::from(geometry.block_size);
     for (&id, f) in &files {
-        let who = format!("file {id} ({:?})", show(&f.name));
-        for (fork_type, fork, name) in [
-            (ForkType::Data, &f.data, "data fork"),
-            (ForkType::Resource, &f.resource, "resource fork"),
-        ] {
-            if fork.logical_size > u64::from(fork.total_blocks).saturating_mul(bs) {
-                report.add(format!(
-                    "{who}: the {name} is {} bytes but holds only {} blocks",
-                    fork.logical_size, fork.total_blocks
-                ));
-            }
-            match fork_map(geometry, id, fork_type, fork, Some(extents)) {
-                Ok(map)
-                    if fork_type == ForkType::Data
-                        && forks.is_journal_file(f.parent, &f.name, &runs_of(&map)) => {}
-                Ok(map) => forks.add_map(&format!("{who} {name}"), id, fork_type, &map, report),
-                Err(e) => report.add(format!("{who}: the {name} cannot be mapped: {e}")),
-            }
+        claim_file(id, f, extents, geometry, forks, report);
+    }
+    Ok(())
+}
+
+/// A file's fork, as a message names it: built only when there is one.
+struct ForkName<'a> {
+    id: u32,
+    name: &'a [u16],
+    fork: &'static str,
+}
+
+impl Display for ForkName<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "file {} ({:?}) {}", self.id, show(self.name), self.fork)
+    }
+}
+
+/// Claims the blocks of both forks of the file `id`.
+fn claim_file(
+    id: u32,
+    f: &FileInfo,
+    extents: &BTree,
+    geometry: Geometry,
+    forks: &mut Forks,
+    report: &mut CheckReport,
+) {
+    let bs = u64::from(geometry.block_size);
+    for (fork_type, fork, name) in [
+        (ForkType::Data, &f.data, "data fork"),
+        (ForkType::Resource, &f.resource, "resource fork"),
+    ] {
+        let who = ForkName {
+            id,
+            name: &f.name,
+            fork: name,
+        };
+        if fork.logical_size > u64::from(fork.total_blocks).saturating_mul(bs) {
+            report.add(format!(
+                "{who} is {} bytes but holds only {} blocks",
+                fork.logical_size, fork.total_blocks
+            ));
         }
+        match fork_map(geometry, id, fork_type, fork, Some(extents)) {
+            Ok(map)
+                if fork_type == ForkType::Data
+                    && forks.is_journal_file(f.parent, &f.name, &runs_of(&map)) => {}
+            Ok(map) => forks.add_map(&who, id, fork_type, &map, report),
+            Err(e) => report.add(format!("{who} cannot be mapped: {e}")),
+        }
+    }
+}
+
+/// [`walk_catalog`] without the folders, threads and names: the files' blocks
+/// only, as the records pass. A record it cannot read claims nothing, so its
+/// blocks show as lost and the whole check runs.
+fn claim_catalog(
+    catalog: &BTree,
+    extents: &BTree,
+    geometry: Geometry,
+    forks: &mut Forks,
+    report: &mut CheckReport,
+) -> Result<()> {
+    /// The first two bytes of a file record.
+    const FILE_RECORD: [u8; 2] = [0, 2];
+    let limit = u64::from(catalog.header().leaf_records).saturating_add(1);
+    let mut seen: u64 = 0;
+    let mut cursor = catalog.first()?;
+    while let Some(record) = cursor.next_record()? {
+        seen = seen.saturating_add(1);
+        if seen > limit {
+            report.add("the catalog has more records than its header says");
+            break;
+        }
+        if !record.data.starts_with(&FILE_RECORD) {
+            continue;
+        }
+        let (Some(key), Ok(Parsed::Record(CatalogRecord::File(f)))) =
+            (CatalogKey::parse(record.key), parse_raw(record.data))
+        else {
+            continue;
+        };
+        let info = FileInfo {
+            parent: key.parent_id,
+            // Only the journal's two files, in the root, are told by name.
+            name: if key.parent_id == ROOT_FOLDER_ID {
+                units_of(key.name_be)
+            } else {
+                Vec::new()
+            },
+            data: f.data_fork,
+            resource: f.resource_fork,
+        };
+        claim_file(f.file_id, &info, extents, geometry, forks, report);
     }
     Ok(())
 }
@@ -1115,7 +1225,26 @@ fn check_space(
     let mut faults = SpaceFaults::default();
     let mut free: u32 = 0;
     let mut wrong: u32 = 0;
-    for block in 0..total {
+    let mut next: u32 = 0;
+    // Bounded: `next` only grows.
+    while next < total {
+        let block = next;
+        // 64 blocks that agree are counted at once; a disk has hundreds of
+        // millions of them.
+        if block & 63 == 0 && total.saturating_sub(block) >= 64 {
+            let at = usize::try_from(block >> 3).unwrap_or(usize::MAX);
+            let on_disk = bitmap
+                .get(at..)
+                .and_then(<[u8]>::first_chunk::<8>)
+                .map(|b| u64::from_be_bytes(*b).reverse_bits());
+            let wanted = forks.claimed.word(block) | structural.word(block);
+            if on_disk == Some(wanted) {
+                free = free.saturating_add(wanted.count_zeros());
+                next = block.saturating_add(64);
+                continue;
+            }
+        }
+        next = block.saturating_add(1);
         let used_in_bitmap = bitmap
             .get(usize::try_from(block >> 3).unwrap_or(usize::MAX))
             .is_some_and(|b| b & (0x80 >> (block & 7)) != 0);
