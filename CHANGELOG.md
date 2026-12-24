@@ -2,7 +2,7 @@
 
 ## 26.1.1-a
 
-- A writable mount with a repair journal checks a sound volume several times faster: it looks at the trees, the files' blocks and the bitmap, and runs the whole check only where one of those is wrong (1,000,000 files: 10 s to 1 s).
+- A writable mount with a repair journal checks a sound volume several times faster: it looks at the trees, the files' blocks and the bitmap, and runs the whole check only where one of those is wrong (1,000,000 files, release build, warm cache: 6 to 9 s before, about 1 s now). A volume with a fault in its space map takes as long as before.
 - Licence: MPL-2.0 (26.1.0-a was published under GPL-3.0-or-later and stays under it, and is yanked). The version moves to 26.1.1-a so the new licence is on crates.io.
 
 ## 26.0.3-a
