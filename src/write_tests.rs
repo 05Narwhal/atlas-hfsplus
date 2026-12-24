@@ -60,7 +60,13 @@ pub(crate) fn refusal(image: Vec<u8>) -> String {
         Err(Error::ReadOnly { reason }) => {
             // health() says so too, except for what only reading the bitmap and the trees
             // for editing finds.
-            let deep = ["allocation", "B-tree"].iter().any(|w| reason.contains(w));
+            let deep = [
+                "bitmap marks block",
+                "B-tree is not one",
+                "allocation file is not one",
+            ]
+            .iter()
+            .any(|w| reason.contains(w));
             if let Ok(reader) = crate::mount(Arc::new(MemSource::new(image))) {
                 let health = reader.health();
                 assert!(
