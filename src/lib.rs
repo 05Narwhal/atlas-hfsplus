@@ -184,6 +184,12 @@ const _: () = {
 /// attributes file that is present), the catalog's name order or the root
 /// folder's thread record is damaged.
 pub fn mount(source: Arc<dyn BlockSource>) -> Result<HfsPlus> {
+    mount_judged(source, true)
+}
+
+/// [`mount`], with what a write mount would say left unknown unless `judge`: the writer
+/// refreshes its reader often and answers `health()` itself.
+pub(crate) fn mount_judged(source: Arc<dyn BlockSource>, judge: bool) -> Result<HfsPlus> {
     let located = locate(&*source)?;
     let raw_header = read_header(&*volume_in(Arc::clone(&source), &located)?)?;
     // The journal overlay works in device coordinates (journal block
@@ -192,7 +198,11 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<HfsPlus> {
     // journal usually carries a newer one.
     let opened = journal::open(Arc::clone(&source), located.offset, &raw_header)?;
     // Judged on the disk as it is, which is what a write mount sees.
-    let health = write::health_of(&source, &located, &opened.state);
+    let health = if judge {
+        write::health_of(&source, &located, &opened.state)
+    } else {
+        VolumeHealth::unknown()
+    };
     let volume = volume_in(opened.device, &located)?;
     let header = read_header(&*volume)?;
     let geometry = Geometry {

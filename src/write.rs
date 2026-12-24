@@ -108,7 +108,7 @@ use crate::unicode::{NameCompare, compose, decompose};
 use crate::volume_header::{
     JOURNALED_MOUNT_VERSION, Located, VOLUME_HEADER_LEN, VOLUME_HEADER_OFFSET, VolumeHeader, locate,
 };
-use crate::{CATALOG_FILE_ID, EXTENTS_FILE_ID, HfsPlus, cnid, mount};
+use crate::{CATALOG_FILE_ID, EXTENTS_FILE_ID, HfsPlus, cnid, mount, mount_judged};
 use atlas_fs_core::capability::Capabilities;
 use atlas_fs_core::fs::JournalState;
 
@@ -1025,7 +1025,7 @@ impl Volume {
         }
         // A fresh view of what is now on disk. A failure leaves the old one
         // (stale, not wrong about structure); the next commit tries again.
-        if let Ok(fresh) = mount(Arc::clone(source)) {
+        if let Ok(fresh) = mount_judged(Arc::clone(source), false) {
             *guard = fresh;
         }
         Ok(())
