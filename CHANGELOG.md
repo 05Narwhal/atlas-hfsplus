@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 26.2.0-a
 
 - `FileSystem::capabilities`, `volume_uuid` (the UUID macOS shows for the volume, as `blkid` reads it; new dependency `md-5`), `link_count` (a file's hard links; folder links are not counted) and `health`: the mount runs the write mount's checks of the header and journal and keeps what they say.
 
