@@ -129,7 +129,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Overwrite | - | generated images (`release:HFS+ (HFSX, journaled)`) |
 | Check | - | generated images (`release:HFS+ (HFSX, journaled)`): fsck.hfsplus -fn, also on volumes mkfs and the Linux driver made, which that driver then reads and writes (tools/y5/hfs-native.sh); Linux fsck does not replay a journal |
 | Crash safety | - | generated images (`release:HFS+ (HFSX, journaled)`) |
-| Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |
+| Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (done by Disk Atlas, not by this crate); a difference stops the job and names the file; on by default except NTFS on Windows |
 | Repair inside a write | - | generated images (`test:lost_blocks_and_a_stale_count_are_put_right_by_the_first_write`): blocks nothing holds are freed, blocks of files marked free are marked used and the free count corrected, as fsck.hfsplus -fp does, with a repair journal that keeps the old bytes first; nothing is freed when anything else is wrong, and a volume whose used blocks are marked free and cannot be repaired is then refused; judged by fsck.hfsplus on volumes mkfs.hfsplus made and the Linux driver filled |
 
 Limits and unsupported features:

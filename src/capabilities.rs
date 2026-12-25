@@ -41,7 +41,7 @@ const HFSPLUS_WRITE: &[Cell] = &[
         .proof("release:HFS+ (HFSX, journaled)")
         .note("fsck.hfsplus -fn, also on volumes mkfs and the Linux driver made, which that driver then reads and writes (tools/y5/hfs-native.sh); Linux fsck does not replay a journal"),
     Cell::new(F::CrashSafety, L::GeneratedImages).proof("release:HFS+ (HFSX, journaled)"),
-    Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows"),
+    Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (done by Disk Atlas, not by this crate); a difference stops the job and names the file; on by default except NTFS on Windows"),
     Cell::new(F::RepairInWrite, L::GeneratedImages)
         .proof("test:lost_blocks_and_a_stale_count_are_put_right_by_the_first_write")
         .note("blocks nothing holds are freed, blocks of files marked free are marked used and the free count corrected, as fsck.hfsplus -fp does, with a repair journal that keeps the old bytes first; nothing is freed when anything else is wrong, and a volume whose used blocks are marked free and cannot be repaired is then refused; judged by fsck.hfsplus on volumes mkfs.hfsplus made and the Linux driver filled"),
