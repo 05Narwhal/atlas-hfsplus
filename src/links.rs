@@ -169,8 +169,7 @@ impl LinkResolver {
 
     /// True when a listing of `parent` leaves out its child `id`: the
     /// private folders of the root. The one rule the listing, `lookup` and
-    /// `scan` all apply; names hidden later (`design/m3-leftovers.md` §1.4)
-    /// join here.
+    /// `scan` all apply.
     pub fn hidden_in_listing(&self, parent: u32, id: u32) -> bool {
         parent == ROOT_FOLDER_ID && self.is_private_folder(id)
     }

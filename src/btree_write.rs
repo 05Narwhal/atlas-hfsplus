@@ -752,8 +752,8 @@ where
 
     /// The changed nodes as `(byte offset in the tree file, bytes)`: new
     /// nodes first, then changed existing nodes, the header node last. Write
-    /// them in this order (design §3.4: a node is on disk before the node
-    /// that points at it).
+    /// them in this order (a node is on disk before the node that points at
+    /// it).
     pub fn dirty_nodes(&self) -> Vec<(u64, &[u8])> {
         let size = u64::from(self.header.node_size);
         let mut fresh: Vec<u32> = Vec::new();

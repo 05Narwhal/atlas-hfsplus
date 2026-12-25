@@ -9,7 +9,7 @@
 //! A writable mount of a journaled volume does not write its metadata where
 //! it belongs. It collects every metadata write of an operation (the bitmap
 //! pieces, the dirty B-tree nodes, the volume header) and hands the list to a
-//! [`JournalWriter`], which makes one transaction of it (design 3.5):
+//! [`JournalWriter`], which makes one transaction of it:
 //!
 //! 1. the transaction goes into the journal at `end` (block list headers of
 //!    `blhdr_size` bytes, each followed by its blocks), and the target is

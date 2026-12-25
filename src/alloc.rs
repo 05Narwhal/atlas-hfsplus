@@ -475,7 +475,7 @@ impl Allocator {
     /// set again: the bitmap with this operation's allocations and without its
     /// frees. A commit writes this first and the real pieces after the trees,
     /// so a crash in between leaks blocks (set but unowned) and never frees a
-    /// block a record still points at (design 3.4). The pieces are copies.
+    /// block a record still points at. The pieces are copies.
     pub fn dirty_pieces_before_frees(&self) -> Vec<(u64, Vec<u8>)> {
         let mut out: Vec<(u64, Vec<u8>)> = self
             .pieces

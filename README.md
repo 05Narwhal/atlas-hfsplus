@@ -8,6 +8,7 @@ HFS+ is the Mac OS Extended format used on Macs, iPods and Time Machine drives b
 
 ## Features
 
+- **Writing**: new files and folders, overwrite, rename and move, remove, through the journal where the volume has one; a checker that reads a volume back.
 - Finds the volume **bare or inside a classic HFS wrapper**.
 - **Replays a dirty journal in memory** when macOS would; the image is never written.
 - Catalog, extents-overflow and attributes **B-trees**, hard links to files and folders, and symbolic links.
@@ -41,7 +42,7 @@ for entry in batch.iter() {
 
 ## Public building blocks
 
-The `btree`, `extents` (fork mapping), `catalog`, `compression` and `unicode` modules are public because other formats build on them: `atlas-hfs` (classic HFS), `atlas-apfs` (decmpfs) and `atlas-dmg` (Apple disk images).
+The `btree`, `btree_write`, `alloc`, `extents` (fork mapping), `catalog`, `compression` and `unicode` modules are public because other formats build on them: `atlas-hfs` (classic HFS), `atlas-apfs` (decmpfs) and `atlas-dmg` (LZFSE).
 
 ## Safety and robustness
 

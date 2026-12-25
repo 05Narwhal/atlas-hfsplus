@@ -48,7 +48,7 @@
 //!
 //! On a journaled volume a commit is: file data to new blocks -> flush -> one
 //! journal transaction holding the final bitmap pieces, every dirty node of
-//! every tree and the volume header ([`crate::journal_write`]) -> the
+//! every tree and the volume header -> the
 //! alternate volume header when pending. A crash leaves the volume as it was or
 //! as the transaction made it (our reader and macOS replay it); the journal is
 //! empty again when the commit returns, and stays so after `close`. A
@@ -1090,7 +1090,7 @@ impl Volume {
         Ok(regrown)
     }
 
-    /// A commit on a journaled volume (design 3.4 and 3.5): the file data is
+    /// A commit on a journaled volume: the file data is
     /// flushed, then every metadata write (the final bitmap pieces, the dirty
     /// nodes of every tree, the volume header) goes into one journal
     /// transaction, so a crash leaves all of it or none. The alternate volume
@@ -1317,7 +1317,7 @@ impl Volume {
         }))
     }
 
-    /// The name as stored after the format's rules (design §4.1): the exact
+    /// The name as stored after the format's rules: the exact
     /// inverse of the reader's display decoding (the reader shows a stored
     /// name composed and otherwise as it is), decomposed.
     fn encode_name(&self, parent: u32, name: &str) -> Result<Vec<u16>> {

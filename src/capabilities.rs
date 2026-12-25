@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Julian A. Loy.
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
-//! What this crate can do, as data (Y5 A1). The README table is generated from it;
+//! What this crate can do, as data. The README table is generated from it;
 //! `tests/capabilities.rs` fails when the two drift apart.
 
 use atlas_fs_core::capability::{

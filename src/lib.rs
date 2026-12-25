@@ -3,15 +3,17 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! HFS+ and HFSX, read-only (big-endian).
+//! An HFS+ and HFSX reader and writer (the on-disk format is big-endian).
 //!
-//! [`mount`] finds the volume in its source (bare or inside an HFS
-//! wrapper), replays its journal in memory when macOS would, reads the
-//! volume header, opens the extents overflow, catalog
-//! and attributes B-trees and finds the hard link folders. [`HfsPlus`] then
-//! answers the [`FileSystem`] calls from the catalog, and reads file content
-//! (decompressing decmpfs files) and extended attributes through the same
-//! trait.
+//! [`mount`] finds the volume in its source (bare or inside an HFS wrapper),
+//! replays its journal in memory when macOS would, reads the volume header,
+//! opens the extents overflow, catalog and attributes B-trees and finds the
+//! hard link folders. [`HfsPlus`] then answers the [`FileSystem`] calls from
+//! the catalog, and reads file content (decompressing decmpfs files) and
+//! extended attributes through the same trait.
+//!
+//! [`write::mount_writable`] opens a volume for writing, after checks that
+//! refuse a volume that needs repair first. The guide below covers each topic.
 //!
 //! Damaged input is an error, never a panic: every length, offset and count
 //! read from the disk is checked before use.
@@ -37,7 +39,7 @@
 //! # Ok(())
 //! # }
 //! ```
-
+#![doc = include_str!("../docs/guide.md")]
 #![forbid(unsafe_code)]
 // On-disk bytes are hostile. These lints make the usual ways of trusting
 // them (unchecked indexing, arithmetic and casts, panicking shortcuts) fail

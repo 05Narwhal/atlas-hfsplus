@@ -15,7 +15,7 @@
 //!
 //! Nothing here reaches the disk but the data blocks: the allocator's bitmap
 //! pieces and the extents tree's nodes stay in memory until the caller commits
-//! them in the order of the design (data, bitmap, nodes, volume header). A
+//! them in order (data, bitmap, nodes, volume header). A
 //! failed or cancelled write leaves the allocator and the extents tree exactly
 //! as they were; the data blocks it already wrote are free blocks and hold
 //! garbage.
@@ -34,7 +34,7 @@ use crate::extents::{
     ExtentDescriptor, ExtentRecord, ForkMap, ForkType, Geometry, encode_extent_record,
 };
 
-/// Most runs one fork may use (design §3.1). More is "too fragmented".
+/// Most runs one fork may use. More is "too fragmented".
 pub const MAX_RUNS: usize = 512;
 
 /// Extents in a fork descriptor and in an overflow record.
@@ -347,8 +347,7 @@ fn bad_fork(file_id: u32, what: &'static str) -> Error {
 /// The runs must add up to exactly `total_blocks`, and the content must fit
 /// them: a record that is missing or adds nothing, a fork with more blocks
 /// than its descriptor says, or a `logical_size` past the blocks is `Corrupt`.
-/// The loop is bounded by [`MAX_OVERFLOW_RECORDS`] and stops at the first
-/// record that is missing.
+/// The loop is bounded and stops at the first record that is missing.
 pub fn read_fork_runs<C>(
     extents: &mut TreeWriter<C>,
     block_size: u32,
